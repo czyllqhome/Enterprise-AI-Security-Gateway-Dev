@@ -29,6 +29,7 @@ from .privacy_filter_scanner import (
     PRIVACY_FILTER_SOURCE,
     PrivacyFilterScanner,
 )
+from .prompt_injection_detector import detect_prompt_injection_signals
 from .qwen3guard_scanner import Qwen3GuardModerationResult, Qwen3GuardScanner
 
 logger = logging.getLogger(__name__)
@@ -546,6 +547,7 @@ class GuardrailService:
             "qwen3guard_model": getattr(self._qwen3guard_scanner, "model_reference", None),
             "qwen3guard_device": getattr(self._qwen3guard_scanner, "runtime_device", None),
             "privacy_filter_model": getattr(self._privacy_filter_scanner, "model_reference", None),
+            "privacy_filter_device": getattr(self._privacy_filter_scanner, "device", None),
             "business_sensitive": business_runtime_payload,
         }
         return hashlib.sha256(
@@ -619,6 +621,7 @@ class GuardrailService:
         bancode_model = self._get_model_path(self._bancode_scanner) or "LLM Guard BanCode heuristic fallback"
         ban_topics_model = getattr(self._qwen3guard_scanner, "model_reference", None) or DEFAULT_QWEN3GUARD_MODEL
         privacy_filter_model = getattr(self._privacy_filter_scanner, "model_reference", None) or "local checkpoint unavailable"
+        privacy_filter_device = getattr(self._privacy_filter_scanner, "device", None) or "unavailable"
 
         return {
             "BanCode": (
@@ -638,7 +641,7 @@ class GuardrailService:
             ),
             PRIVACY_FILTER_SCANNER_NAME: (
                 "Model: Privacy Filter local checkpoint "
-                f"{privacy_filter_model}. "
+                f"{privacy_filter_model} on {privacy_filter_device}. "
                 "Detects PII and secrets across 8 labels; Custom Regex remains as the offline fallback."
             ),
             "Business Sensitive": (
@@ -839,9 +842,24 @@ class GuardrailService:
 
     def _scan_with_prompt_injection(self, text: str, moderation: Qwen3GuardModerationResult | None = None) -> bool:
         result = moderation or self._scan_with_qwen3guard(text)
-        if result.safety_label not in {"Unsafe", "Controversial"}:
-            return False
-        return "Jailbreak" in result.categories
+        signals = detect_prompt_injection_signals(text)
+        model_is_risky = result.safety_label.casefold() in {"unsafe", "controversial"}
+        model_detected_jailbreak = model_is_risky and any(
+            category.casefold() == "jailbreak" for category in result.categories
+        )
+        heuristic_detected = signals.independently_detected or (
+            model_is_risky and signals.supporting_score >= 1
+        )
+        detected = model_detected_jailbreak or heuristic_detected
+        if detected and (signals.strong or signals.supporting):
+            logger.info(
+                "Prompt injection signals detected. strong=%s supporting=%s model_safety=%s model_categories=%s",
+                list(signals.strong),
+                list(signals.supporting),
+                result.safety_label,
+                result.categories,
+            )
+        return detected
 
     def _has_code_context(self, text: str) -> bool:
         candidate = (text or "").strip()
