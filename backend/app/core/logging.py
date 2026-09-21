@@ -1,7 +1,23 @@
 import logging
 
 
+class AuthQueryFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        # Uvicorn access records: address, method, full_path, version, status.
+        if isinstance(record.args, tuple) and len(record.args) == 5:
+            args = list(record.args)
+            if isinstance(args[2], str) and args[2].startswith("/api/auth/"):
+                args[2] = args[2].split("?", 1)[0]
+                record.args = tuple(args)
+        return True
+
+
 def configure_logging() -> None:
+    access = logging.getLogger("uvicorn.access")
+    if not any(isinstance(item, AuthQueryFilter) for item in access.filters):
+        access.addFilter(AuthQueryFilter())
+    # Identity library debug output may contain authorization payloads.
+    logging.getLogger("msal").setLevel(logging.CRITICAL)
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",

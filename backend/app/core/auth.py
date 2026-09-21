@@ -27,7 +27,7 @@ def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(
         raise credentials_error
 
     user = db.scalar(select(User).where(User.username == username))
-    if user is None or not user.is_active:
+    if user is None or user.deleted_at is not None or not user.is_active:
         raise credentials_error
     return user
 

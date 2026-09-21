@@ -1,4 +1,5 @@
-import { FormEvent, useState } from "react";
+import { FormEvent, useEffect, useState } from "react";
+import { apiBaseUrl, apiFetch } from "../api/client";
 import { Navigate, useNavigate } from "react-router-dom";
 import { LockKeyhole, ShieldCheck } from "lucide-react";
 import { useAuth } from "../state/AuthContext";
@@ -10,6 +11,11 @@ export function LoginPage() {
   const [password, setPassword] = useState("");
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+  const [microsoftEnabled, setMicrosoftEnabled] = useState(false);
+  useEffect(() => {
+    apiFetch<{ microsoft: boolean }>("/api/auth/methods")
+      .then((methods) => setMicrosoftEnabled(methods.microsoft)).catch(() => setMicrosoftEnabled(false));
+  }, []);
 
   if (user) {
     return <Navigate to={user.role === "admin" ? "/admin" : "/app/chat"} replace />;
@@ -58,6 +64,10 @@ export function LoginPage() {
             {loading ? "登录中..." : "登录"}
           </button>
         </form>
+        {microsoftEnabled && <button className="secondary-btn" disabled={loading} onClick={() => {
+          setLoading(true);
+          window.location.assign(`${apiBaseUrl}/api/auth/microsoft/login`);
+        }}>使用 Microsoft 登录</button>}
       </section>
     </main>
   );

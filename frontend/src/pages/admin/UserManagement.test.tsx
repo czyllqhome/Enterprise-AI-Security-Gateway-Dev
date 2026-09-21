@@ -1,0 +1,116 @@
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { UsersPage } from "./UsersPage";
+import { LogsPage } from "./LogsPage";
+import { apiFetch } from "../../api/client";
+
+vi.mock("../../api/client", () => ({ apiFetch: vi.fn() }));
+vi.mock("../../state/AuthContext", () => ({ useAuth: () => ({ user: { id: 1 } }) }));
+const admin = { id: 1, username: "admin", display_name: "Admin", role: "admin", auth_source: "local", is_active: true };
+const alice = { id: 2, username: "alice", display_name: "Alice", role: "user", auth_source: "local", is_active: true };
+const api = vi.mocked(apiFetch);
+const event = { id: 1, action: "user_deleted", result: "success", actor_username: "admin", actor_display_name: "Admin",
+  target_username: "alice", target_display_name: "Alice", auth_source: "local", reason: "completed", created_at: "2026-09-21T10:00:00Z" };
+
+beforeEach(() => {
+  api.mockReset();
+  HTMLDialogElement.prototype.showModal = function () { this.setAttribute("open", ""); };
+  HTMLDialogElement.prototype.close = function () { this.removeAttribute("open"); };
+});
+afterEach(cleanup);
+
+async function openDelete() {
+  render(<UsersPage />);
+  await screen.findByText("Alice");
+  const buttons = screen.getAllByRole("button", { name: "删除" });
+  expect((buttons[0] as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.click(buttons[1]);
+  return screen.getByRole("dialog");
+}
+
+describe("User deletion", () => {
+  it("confirms identity and allows cancellation without sending a request", async () => {
+    api.mockResolvedValue([admin, alice]);
+    const dialog = await openDelete();
+    expect(within(dialog).getByText("Alice（alice）")).toBeTruthy();
+    expect(within(dialog).getByText("删除后无法登录，历史日志和业务数据保留。")).toBeTruthy();
+    fireEvent.click(within(dialog).getByRole("button", { name: "取消" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(api.mock.calls.some(([, options]) => options?.method === "DELETE")).toBe(false);
+  });
+
+  it("prevents repeated deletion and refreshes after success", async () => {
+    let complete!: () => void;
+    let deleted = false;
+    api.mockImplementation(async (_path, options) => {
+      if (options?.method === "DELETE") {
+        await new Promise<void>((resolve) => { complete = resolve; });
+        deleted = true;
+        return undefined;
+      }
+      return deleted ? [admin] : [admin, alice];
+    });
+    const dialog = await openDelete();
+    fireEvent.click(within(dialog).getByRole("button", { name: "确认删除" }));
+    const pending = within(dialog).getByRole("button", { name: "删除中…" });
+    expect((pending as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(pending);
+    expect(api.mock.calls.filter(([, options]) => options?.method === "DELETE")).toHaveLength(1);
+    complete();
+    await screen.findByText("用户已删除，历史日志和业务数据已保留。");
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.queryByText("Alice")).toBeNull();
+  });
+
+  it("keeps the dialog and displays deletion errors", async () => {
+    api.mockImplementation(async (_path, options) => {
+      if (options?.method === "DELETE") throw new Error("删除失败，请重试。");
+      return [admin, alice];
+    });
+    const dialog = await openDelete();
+    fireEvent.click(within(dialog).getByRole("button", { name: "确认删除" }));
+    expect((await screen.findByRole("alert")).textContent).toBe("删除失败，请重试。");
+    expect(screen.getByRole("dialog")).toBeTruthy();
+    expect(screen.getByText("Alice")).toBeTruthy();
+  });
+});
+
+describe("User management logs", () => {
+  it("defaults to Prompt logs, then filters, paginates and refreshes user logs", async () => {
+    api.mockImplementation(async (path) => path.startsWith("/api/logs/user-management") ? { items: [event], total: 30 } : []);
+    render(<LogsPage />);
+    await waitFor(() => expect(api).toHaveBeenCalledWith("/api/logs"));
+    fireEvent.click(screen.getByRole("button", { name: "用户管理日志" }));
+    await screen.findByText("Alice");
+    fireEvent.change(screen.getByLabelText("操作类型"), { target: { value: "login" } });
+    await waitFor(() => expect(api.mock.calls[api.mock.calls.length - 1]?.[0]).toContain("action=login"));
+    fireEvent.change(screen.getByLabelText("操作结果"), { target: { value: "failure" } });
+    await waitFor(() => expect(api.mock.calls[api.mock.calls.length - 1]?.[0]).toContain("result=failure"));
+    fireEvent.change(screen.getByLabelText("搜索用户管理日志"), { target: { value: "alice" } });
+    await waitFor(() => expect(api.mock.calls[api.mock.calls.length - 1]?.[0]).toContain("keyword=alice"));
+    await waitFor(() => expect((screen.getByRole("button", { name: "下一页" }) as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(screen.getByRole("button", { name: "下一页" }));
+    await waitFor(() => expect(api.mock.calls[api.mock.calls.length - 1]?.[0]).toContain("offset=25"));
+    await waitFor(() => expect((screen.getByRole("button", { name: "刷新" }) as HTMLButtonElement).disabled).toBe(false));
+    const calls = api.mock.calls.length;
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+    await waitFor(() => expect(api.mock.calls.length).toBe(calls + 1));
+    fireEvent.click(screen.getByRole("button", { name: "Prompt 日志" }));
+    await screen.findByPlaceholderText("按用户、脱敏内容或实体类型过滤");
+  });
+
+  it("shows load errors and supports retry", async () => {
+    let failed = true;
+    api.mockImplementation(async (path) => {
+      if (!path.startsWith("/api/logs/user-management")) return [];
+      if (failed) throw new Error("无法加载日志");
+      return { items: [], total: 0 };
+    });
+    render(<LogsPage />);
+    fireEvent.click(screen.getByRole("button", { name: "用户管理日志" }));
+    expect((await screen.findByRole("alert")).textContent).toBe("无法加载日志");
+    failed = false;
+    fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+    await screen.findByText("没有符合当前筛选条件的日志。");
+  });
+});

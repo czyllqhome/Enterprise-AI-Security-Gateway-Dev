@@ -1,4 +1,7 @@
 export type User = {
+  auth_source: "local" | "microsoft";
+  tenant_id?: string | null;
+  object_id?: string | null;
   id: number;
   username: string;
   display_name: string;
@@ -233,3 +236,20 @@ export type TokenUsageMonitoring = {
   users: TokenUsageUser[];
   trend: Array<{ label: string; input_tokens: number; output_tokens: number; total_tokens: number }>;
 };
+
+export type UserAuditAction = "login" | "user_created" | "user_deleted" | "password_reset" | "password_changed";
+export type UserManagementLog = {
+  id: number;
+  created_at: string;
+  action: UserAuditAction;
+  result: "success" | "failure";
+  actor_id: number | null;
+  actor_username: string;
+  actor_display_name: string;
+  target_id: number | null;
+  target_username: string;
+  target_display_name: string;
+  auth_source: string;
+  reason: string;
+};
+export type UserManagementLogPage = { items: UserManagementLog[]; total: number };

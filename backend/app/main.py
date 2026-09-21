@@ -7,6 +7,7 @@ from sqlalchemy import inspect, text
 
 from .api.routes_admin_users import router as admin_users_router
 from .api.routes_auth import router as auth_router
+from .api.routes_microsoft_auth import router as microsoft_auth_router
 from .api.routes_chat import router as chat_router
 from .api.routes_console import router as console_router
 from .api.routes_file_review import router as file_review_router
@@ -54,6 +55,10 @@ def ensure_schema_compatibility(engine) -> None:
 async def lifespan(_: FastAPI):
     configure_logging()
     engine = configure_database()
+    if "users" in inspect(engine).get_table_names():
+        columns = {column["name"] for column in inspect(engine).get_columns("users")}
+        if not {"auth_source", "deleted_at"}.issubset(columns):
+            raise RuntimeError("Database migration required: run alembic upgrade head before starting the API.")
     Base.metadata.create_all(bind=engine)
     ensure_schema_compatibility(engine)
     db = SessionLocal()
@@ -86,6 +91,7 @@ app.add_middleware(
 )
 app.include_router(health_router)
 app.include_router(auth_router)
+app.include_router(microsoft_auth_router)
 app.include_router(admin_users_router)
 app.include_router(sessions_router)
 app.include_router(chat_router)

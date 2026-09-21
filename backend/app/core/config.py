@@ -12,6 +12,12 @@ DEFAULT_QWEN3GUARD_MODEL = "Qwen/Qwen3Guard-Gen-4B"
 
 
 class Settings(BaseSettings):
+    microsoft_login_enabled: bool = Field(default=False, alias="MICROSOFT_LOGIN_ENABLED")
+    microsoft_client_id: str = Field(default="", alias="MICROSOFT_CLIENT_ID")
+    microsoft_client_secret: str = Field(default="", alias="MICROSOFT_CLIENT_SECRET")
+    microsoft_redirect_uri: str = Field(default="http://127.0.0.1:8002/api/auth/microsoft/callback", alias="MICROSOFT_REDIRECT_URI")
+    microsoft_frontend_callback_url: str = Field(default="http://127.0.0.1:5173/auth/microsoft/callback", alias="MICROSOFT_FRONTEND_CALLBACK_URL")
+    microsoft_auth_cookie_secure: bool = Field(default=True, alias="MICROSOFT_AUTH_COOKIE_SECURE")
     office_converter_path: str = Field(default="", alias="OFFICE_CONVERTER_PATH")
     office_converter_timeout: int = Field(default=120, ge=1, le=600, alias="OFFICE_CONVERTER_TIMEOUT")
     file_review_policy_version: str = Field(default="1", alias="FILE_REVIEW_POLICY_VERSION")

@@ -11,6 +11,7 @@ from .scan_event import ScanEvent
 from .system_setting import SystemSetting
 from .uploaded_file import UploadedFile
 from .user import User
+from .microsoft_auth import MicrosoftIdentity, MicrosoftAuthTransaction
 
 __all__ = [
     "ChatSession",
@@ -22,3 +23,5 @@ __all__ = [
     "UploadedFile",
     "User",
 ]
+
+from .user_management_log import UserManagementLog
