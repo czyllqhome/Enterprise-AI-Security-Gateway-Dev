@@ -1,9 +1,12 @@
 from datetime import datetime
+from typing import Literal
+from uuid import UUID
 
 from pydantic import BaseModel, Field
 
 
 class UserResponse(BaseModel):
+    auth_source: str = "local"
     id: int
     username: str
     display_name: str
@@ -32,3 +35,16 @@ class UserUpdateRequest(BaseModel):
 
 class PasswordResetRequest(BaseModel):
     new_password: str = Field(min_length=1, max_length=256)
+
+
+class MicrosoftUserCreateRequest(BaseModel):
+    tenant_id: UUID
+    object_id: UUID
+    display_name: str = Field(min_length=1, max_length=128, pattern=r"\S")
+    role: Literal["user", "admin"] = "user"
+    is_active: bool = True
+
+
+class AdminUserResponse(UserResponse):
+    tenant_id: str | None = None
+    object_id: str | None = None

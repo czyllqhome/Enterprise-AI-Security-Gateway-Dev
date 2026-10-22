@@ -16,3 +16,27 @@ class LogEntryResponse(BaseModel):
     created_at: datetime
 
     model_config = {"from_attributes": True}
+
+
+UserAuditAction = Literal["login", "user_created", "user_deleted", "password_reset", "password_changed"]
+
+
+class UserManagementLogResponse(BaseModel):
+    id: int
+    created_at: datetime
+    action: UserAuditAction
+    result: Literal["success", "failure"]
+    actor_id: int | None
+    actor_username: str
+    actor_display_name: str
+    target_id: int | None
+    target_username: str
+    target_display_name: str
+    auth_source: str
+    reason: str
+    model_config = {"from_attributes": True}
+
+
+class UserManagementLogPage(BaseModel):
+    items: list[UserManagementLogResponse]
+    total: int

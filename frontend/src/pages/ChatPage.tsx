@@ -1,4 +1,4 @@
-import { ChangeEvent, FormEvent, useEffect, useMemo, useRef, useState } from "react";
+import { ChangeEvent, DragEvent, FormEvent, KeyboardEvent, useEffect, useMemo, useRef, useState } from "react";
 import { CheckCircle2, FileText, LoaderCircle, LogOut, MessageSquarePlus, Paperclip, Send, ShieldAlert, Trash2, X } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import { apiFetch, apiStream } from "../api/client";
@@ -129,6 +129,8 @@ export function ChatPage() {
   const messageInputRef = useRef<HTMLTextAreaElement | null>(null);
   const messagePaneRef = useRef<HTMLDivElement | null>(null);
   const attachmentInputRef = useRef<HTMLInputElement | null>(null);
+  const dragDepthRef = useRef(0);
+  const [draggingFile, setDraggingFile] = useState(false);
   const [providers, setProviders] = useState<Provider[]>([]);
   const [sessions, setSessions] = useState<ChatSession[]>([]);
   const [selected, setSelected] = useState<ChatSessionDetail | null>(null);
@@ -272,7 +274,7 @@ export function ChatPage() {
   async function handleSubmit(event: FormEvent) {
     event.preventDefault();
     const prompt = message.trim() || (attachment ? "请总结这个文件。" : "");
-    if (loading || !prompt.trim() || !isAttachmentReadyToSend()) {
+    if (!canSubmit) {
       return;
     }
     setLoading(true);
@@ -446,6 +448,44 @@ export function ChatPage() {
     requestAnimationFrame(resizeMessageInput);
   }
 
+  function handleMessageKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
+    event.preventDefault();
+    if (!event.repeat && canSubmit) event.currentTarget.form?.requestSubmit();
+  }
+
+  function handleDragEnter(event: DragEvent<HTMLElement>) {
+    if (!event.dataTransfer.types.includes("Files")) return;
+    event.preventDefault();
+    dragDepthRef.current += 1;
+    setDraggingFile(true);
+  }
+
+  function handleDragOver(event: DragEvent<HTMLElement>) {
+    if (!event.dataTransfer.types.includes("Files")) return;
+    event.preventDefault();
+    event.dataTransfer.dropEffect = loading || uploadingAttachment ? "none" : "copy";
+  }
+
+  function handleDragLeave(event: DragEvent<HTMLElement>) {
+    if (!event.dataTransfer.types.includes("Files")) return;
+    event.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (!dragDepthRef.current) setDraggingFile(false);
+  }
+
+  function handleAttachmentDrop(event: DragEvent<HTMLElement>) {
+    if (!event.dataTransfer.types.includes("Files")) return;
+    event.preventDefault();
+    dragDepthRef.current = 0;
+    setDraggingFile(false);
+    if (event.dataTransfer.files.length !== 1) {
+      setStatus("每次仅支持上传一个附件，请拖入一张图片或一个文件。");
+      return;
+    }
+    void uploadAttachment(event.dataTransfer.files[0]);
+  }
+
   function handleSampleChange(event: ChangeEvent<HTMLSelectElement>) {
     const sample = demoSamples.find((item) => item.name === event.target.value);
     if (!sample) {
@@ -468,6 +508,16 @@ export function ChatPage() {
       return;
     }
 
+    await uploadAttachment(file);
+  }
+
+  async function uploadAttachment(file: File) {
+    if (loading || uploadingAttachment) return;
+    if (!/\.(docx|xlsx|pptx|pdf|png|jpe?g|bmp|webp)$/i.test(file.name)) {
+      setStatus("不支持此文件格式，请上传 Office、PDF 或 PNG、JPG、JPEG、BMP、WebP 图片。");
+      return;
+    }
+    setPreview(null);
     setAttachment(null);
     setAttachmentNoticeOpen(false);
     setAcknowledgedAttachmentReview(null);
@@ -588,12 +638,13 @@ export function ChatPage() {
     provider
       && model
       && !loading
+      && !uploadingAttachment
       && isAttachmentReadyToSend()
       && (message.trim() || attachment?.status === "completed"),
   );
 
   return (
-    <main className="app-shell">
+    <main className="app-shell chat-shell">
       <aside className="sidebar">
         <div className="sidebar-head">
           <strong>AI Gateway</strong>
@@ -624,7 +675,13 @@ export function ChatPage() {
         </div>
       </aside>
 
-      <section className="chat-workspace">
+      <section
+        className={`chat-workspace${draggingFile ? " dragging-file" : ""}`}
+        onDragEnter={handleDragEnter}
+        onDragOver={handleDragOver}
+        onDragLeave={handleDragLeave}
+        onDrop={handleAttachmentDrop}
+      >
         <header className="workspace-header">
           <div>
             <p className="eyebrow">User Chat</p>
@@ -686,7 +743,6 @@ export function ChatPage() {
           ) : null}
           {selected && !selected.messages.length && !pendingUserMessage ? <p className="empty-state">输入第一条消息开始安全聊天。</p> : null}
           {!selected && !pendingUserMessage ? <p className="empty-state">创建会话后即可开始。</p> : null}
-        </div>
 
         {activeBusinessFindings.length ? (
           <div className="business-modal-backdrop" role="presentation">
@@ -785,6 +841,9 @@ export function ChatPage() {
           </section>
         ) : null}
 
+        </div>
+
+        <footer className="chat-input-dock" aria-label="消息输入区">
         {user?.role === "admin" ? (
           <label className="sample-picker">
             Demo samples
@@ -799,7 +858,7 @@ export function ChatPage() {
 
         <form className="composer" onSubmit={handleSubmit}>
           <div className="composer-input">
-            <textarea ref={messageInputRef} value={message} onChange={handleMessageChange} placeholder="输入消息，系统会先进行安全扫描..." />
+            <textarea ref={messageInputRef} value={message} onChange={handleMessageChange} onKeyDown={handleMessageKeyDown} placeholder="输入消息，Enter 发送，Shift+Enter 换行，也可拖入图片..." />
             {attachmentName ? (
               <section className={`attachment-preview ${attachment?.status === "failed" ? "failed" : ""} ${attachment?.review_result?.review_decision === "block" || isHighRiskAttachment(attachment) ? "blocked" : ""}`}>
                 <div className="attachment-preview-head">
@@ -814,7 +873,7 @@ export function ChatPage() {
                     <strong>{attachmentName}</strong>
                     <small>{attachmentStatusText()} - {formatBytes(attachment?.size_bytes || 0)}</small>
                   </div>
-                  <button type="button" className="attachment-remove" onClick={clearAttachment} title="Remove attachment">
+                  <button type="button" className="attachment-remove" onClick={clearAttachment} disabled={loading || uploadingAttachment} title="Remove attachment">
                     <X size={16} />
                   </button>
                 </div>
@@ -854,13 +913,13 @@ export function ChatPage() {
                 type="button"
                 className="attachment-btn"
                 onClick={() => attachmentInputRef.current?.click()}
-                disabled={!selected || uploadingAttachment}
+                disabled={loading || uploadingAttachment}
                 title="上传附件"
               >
                 <Paperclip size={18} />
                 附件
               </button>
-              <span>支持 Office、PDF 和图片，上传后自动进行安全审核</span>
+              <span>{draggingFile ? "松开即可上传附件（每次一个）" : "Enter 发送 · Shift+Enter 换行 · 支持拖拽 Office、PDF 和图片，上传后自动审核"}</span>
             </div>
           </div>
           <button className="primary-btn" disabled={!canSubmit}>
@@ -868,7 +927,8 @@ export function ChatPage() {
             发送
           </button>
         </form>
-        <div className="status-line">{status}</div>
+        <div className="status-line" role="status">{status}</div>
+        </footer>
       </section>
     </main>
   );

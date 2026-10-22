@@ -1,5 +1,7 @@
 # Enterprise AI Security Gateway
 
+Microsoft 企业及个人账号登录已支持管理员预授权，保留原账号密码登录。启用前须执行数据库迁移并配置微软应用，详见 [Microsoft 登录配置与验收](docs/microsoft-login.md)。
+
 企业 AI 安全网关演示/原型项目，用于在企业使用大模型前提供统一的身份认证、模型接入、安全扫描、敏感信息脱敏、审计日志和管理监控能力。
 
 当前项目拆分为两个本地服务：
@@ -19,10 +21,21 @@
 - 已实现附件上传、原件哈希与 MIME 校验、OpenRouter 图片/PDF 多模态商务敏感审核、Office 快速文字提取，以及基于 PostgreSQL 持久任务和单元断点的异步原件审核。
 - 文件提取、OCR 和视觉识别结果只用于本工具的安全与隐私审核；业务模型接收用户 Prompt 与审核通过的原文件，不会接收自动拼接的提取正文或审核摘要。
 - 后端应用运行时数据库统一使用 PostgreSQL 和 Alembic 迁移，不支持将 SQLite、SQL Server、MySQL 等数据库用于开发或生产运行；启动时仍保留 `Base.metadata.create_all` 与兼容性补字段逻辑。
-- 后端单元测试为提高隔离性和执行速度，部分使用进程内 SQLite；这些测试数据库不会进入应用运行路径。当前前端暂未配置单元测试或 E2E 测试。
+- 后端单元测试为提高隔离性和执行速度，部分使用进程内 SQLite；这些测试数据库不会进入应用运行路径。前端已配置 Vitest、Testing Library 和 jsdom，用于登录回调、用户删除及日志界面测试；尚未配置自动化 E2E 测试。
 - 仓库中仍保留 `backend/app/static/` 旧静态页面资源，但主线前端已经迁移到 `frontend/`。
 
 ## 最近更新（2026-09）
+
+### 用户管理、登录与聊天界面
+
+- 支持管理员预授权的 Microsoft 企业／个人账号登录，与本地账号密码登录并存。Microsoft 用户创建、身份绑定与回调配置见 [Microsoft 登录说明](docs/microsoft-login.md)。
+- Users 增加删除按钮和确认弹窗；不能删除当前登录管理员。删除会清空登录凭据、移除 Microsoft 绑定、使旧令牌无法访问，并保留用户标识、历史聊天、文件和日志。已删除用户不再出现在管理列表，不能重新启用；原用户名保持占用。
+- Logs 分为 Prompt 日志和用户管理日志。用户管理日志记录登录成功／失败、用户创建／删除及密码修改成功，支持按操作、结果、操作者／目标用户筛选和分页，不保存密码、令牌或授权码。
+- 聊天页消息区独立滚动，底部输入框、附件入口和消息状态保持可见；管理员额外保留 Demo samples，普通用户不显示示例选择。长输入与附件详情限制高度，避免挤出输入区域。
+- 新增迁移 `20260921_0002`（Microsoft 登录）和 `20260921_0003`（用户删除及管理日志）。后者兼容启动流程已创建的日志表，校验结构、保留数据并补齐缺失索引；不应通过 `alembic stamp head` 跳过实际迁移。
+- 更新步骤与接口详情见 [用户管理日志说明](docs/user-management-audit.md)。
+
+### 扫描、附件与模型接入
 
 - 聊天扫描器改为并行执行，并为各扫描器设置独立超时、工作线程和总扫描截止时间；响应会返回总耗时及降级扫描器，管理员可通过 `GET /api/console/performance` 查看 p50、p95、p99、错误和超时指标。
 - `POST /api/chat/preview` 会签发短时、一次性的 `scan_proof`。普通确认与流式确认都会校验用户、会话、输入摘要、附件和扫描器配置，防止绕过扫描、篡改内容或重复使用扫描结果。
@@ -222,7 +235,7 @@ uv run python scripts/benchmark_scanners.py --samples 5
 
 ## 部署时数据库迁移
 
-单台 AWS Ubuntu EC2 的完整部署步骤（包含从 `codex/original-attachment-security` 分支 clone、PostgreSQL、systemd、Nginx、HTTPS、验收、升级和回滚）见 [`docs/aws-ubuntu-ec2-deployment-sop.md`](docs/aws-ubuntu-ec2-deployment-sop.md)。原有三服务器拓扑继续参见 [`docs/cloud-deployment-sop.md`](docs/cloud-deployment-sop.md)。
+单台 AWS Ubuntu EC2 的完整部署步骤（包含从 `codex/original-attachment-security` 分支 clone、PostgreSQL、systemd、Nginx、HTTPS、验收、升级和回滚）见 [`docs/aws-ubuntu-ec2-deployment-sop.md`](docs/aws-ubuntu-ec2-deployment-sop.md)。当前三台 EC2 架构的后端首次部署与无备份重装更新流程见 [`docs/aws-ubuntu-ec2-backend-deployment-and-update.md`](docs/aws-ubuntu-ec2-backend-deployment-and-update.md)。原有三服务器拓扑继续参见 [`docs/cloud-deployment-sop.md`](docs/cloud-deployment-sop.md)。
 
 部署到服务器或云主机后，先确认服务器上的 `backend/.env` 已配置生产数据库的 `DATABASE_URL`，然后在后端目录执行 Alembic 迁移：
 
@@ -267,12 +280,16 @@ Invoke-RestMethod http://127.0.0.1:8002/api/health
 
 ```powershell
 Set-Location frontend
-Copy-Item .env.example .env
-npm install
+if (-not (Test-Path .env)) { Copy-Item .env.example .env }
+npm.cmd ci
 npm run dev
 ```
 
-前端默认使用 `VITE_API_BASE_URL=http://127.0.0.1:8002`。
+前端示例配置使用 `VITE_API_BASE_URL=http://127.0.0.1:8002`。已有项目不要覆盖 `.env`；依赖未变化时可直接运行 `npm.cmd run dev`。Windows 的 `npm.cmd` 与 `npm` 功能相同，可避免 PowerShell 对 `npm.ps1` 的执行限制。
+
+**本地地址必须与配置一致。** `localhost` 和 `127.0.0.1` 对浏览器是不同来源。若后端 `CORS_ORIGINS=http://localhost:5173`，请访问 `http://localhost:5173/login`，不要改用下面示例中的 `127.0.0.1`。前端 API 地址、后端 CORS 和 Microsoft 前后端回调地址应配套配置；修改 `.env` 后重启对应服务。
+
+微软登录按钮仅在 `GET /api/auth/methods` 返回 `microsoft: true` 时显示。按钮未出现时，检查后端是否启动、Microsoft 配置是否有效，以及浏览器页面来源是否被 CORS 允许。
 
 常用地址：
 
@@ -292,7 +309,41 @@ npm run dev
 npm run build
 ```
 
+## 用户管理更新后的验证
+
+先停止旧版后端，在 `backend/` 执行：
+
+```powershell
+uv run alembic upgrade head
+uv run alembic current
+```
+
+当前迁移头为 `20260921_0003 (head)`。成功后重启后端；前端开发服务可自动加载界面变更，静态部署则需要重新构建并发布 `frontend/dist`。
+
+```powershell
+# 在 backend/ 下运行相关回归测试
+uv run pytest tests/test_user_management_audit.py tests/test_user_audit_migration.py tests/test_microsoft_auth.py tests/test_complete_prompt_logs.py
+
+# 在 frontend/ 下运行
+npm.cmd test
+npm.cmd run build
+```
+
+可选 PostgreSQL 迁移测试：在后端终端设置 `$env:USER_AUDIT_TEST_POSTGRES = '1'` 后运行 `uv run pytest tests/test_user_audit_migration.py`。测试使用配置数据库中的随机隔离 schema，事务结束后回滚；运行账号需要创建 schema 权限。
+
 ## 核心 API
+
+- `GET /api/auth/methods`
+- `GET /api/auth/microsoft/login`
+- `GET /api/auth/microsoft/callback`
+- `POST /api/auth/microsoft/exchange`
+- `POST /api/auth/change-password`
+- `GET /api/admin/users`
+- `POST /api/admin/users`
+- `POST /api/admin/users/microsoft`
+- `POST /api/admin/users/{user_id}/reset-password`
+- `DELETE /api/admin/users/{user_id}`
+- `GET /api/logs/user-management`
 
 - `POST /api/auth/login`
 - `GET /api/sessions`
@@ -403,3 +454,5 @@ uv run pytest
 - `Base.metadata.create_all` 和 Alembic 迁移同时存在；生产化前应明确数据库迁移策略，避免仅依赖自动建表。
 - 文件审核、Privacy Filter、Qwen3Guard、PaddleOCR 和 Ollama 相关能力可能在首次运行时下载或加载较大的模型文件。
 - 本地示例附件应放在已忽略的 `attachments_testfiles/` 中，不要提交到版本库。
+
+用户删除和管理审计日志的行为、数据库迁移及接口说明见 [用户管理日志](docs/user-management-audit.md)。

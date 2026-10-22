@@ -2,14 +2,17 @@ import { useEffect, useMemo, useState } from "react";
 import { apiFetch } from "../../api/client";
 import type { LogEntry } from "../../api/types";
 import { formatDateTime } from "../../utils/format";
+import { UserManagementLogs } from "./UserManagementLogs";
 import { PageTitle } from "./DashboardPage";
 
 export function LogsPage() {
+  const [tab, setTab] = useState<"prompt" | "users">("prompt");
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [keywordFilter, setKeywordFilter] = useState("");
   const [decisionFilter, setDecisionFilter] = useState<"" | LogEntry["decision"]>("");
 
   useEffect(() => {
+    if (tab !== "prompt") return;
     let active = true;
     const query = decisionFilter ? `?decision=${decisionFilter}` : "";
     apiFetch<LogEntry[]>(`/api/logs${query}`).then((items) => {
@@ -20,7 +23,7 @@ export function LogsPage() {
     return () => {
       active = false;
     };
-  }, [decisionFilter]);
+  }, [decisionFilter, tab]);
 
   const visibleLogs = useMemo(() => {
     const keyword = keywordFilter.trim().toLowerCase();
@@ -42,8 +45,12 @@ export function LogsPage() {
 
   return (
     <>
-      <PageTitle title="Logs" subtitle="记录所有用户 Prompt；敏感内容只展示脱敏版本，不提供原文恢复" />
-      <section className="panel">
+      <PageTitle title="Logs" subtitle="查看 Prompt 安全日志与用户管理操作记录" />
+      <div className="user-actions log-tabs" aria-label="日志类别">
+        <button className={tab === "prompt" ? "primary-btn" : "secondary-btn"} aria-pressed={tab === "prompt"} onClick={() => setTab("prompt")}>Prompt 日志</button>
+        <button className={tab === "users" ? "primary-btn" : "secondary-btn"} aria-pressed={tab === "users"} onClick={() => setTab("users")}>用户管理日志</button>
+      </div>
+      {tab === "users" ? <UserManagementLogs /> : <section className="panel">
         <div className="log-toolbar">
           <input
             className="search-input"
@@ -81,7 +88,7 @@ export function LogsPage() {
           ))}
           {visibleLogs.length === 0 ? <p className="empty-copy">没有符合当前筛选条件的日志。</p> : null}
         </div>
-      </section>
+      </section>}
     </>
   );
 }

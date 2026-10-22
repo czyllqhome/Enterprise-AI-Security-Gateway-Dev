@@ -3,6 +3,7 @@ import ReactDOM from "react-dom/client";
 import { Navigate, RouterProvider, createBrowserRouter } from "react-router-dom";
 import { AuthProvider, useAuth } from "./state/AuthContext";
 import { LoginPage } from "./pages/LoginPage";
+import { MicrosoftCallbackPage } from "./pages/MicrosoftCallbackPage";
 import { ChatPage } from "./pages/ChatPage";
 import { AdminLayout } from "./pages/admin/AdminLayout";
 import { DashboardPage } from "./pages/admin/DashboardPage";
@@ -53,6 +54,7 @@ function RequireAdmin({ children }: { children: React.ReactNode }) {
 const router = createBrowserRouter([
   { path: "/", element: <RootRedirect /> },
   { path: "/login", element: <LoginPage /> },
+  { path: "/auth/microsoft/callback", element: <MicrosoftCallbackPage /> },
   {
     path: "/app/chat",
     element: (

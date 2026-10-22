@@ -1,5 +1,7 @@
 # Enterprise AI Security Gateway Backend
 
+Microsoft OIDC login is available alongside password login, with administrator-provisioned identities. See [Microsoft setup, migration, and verification](../docs/microsoft-login.md) before enabling it.
+
 FastAPI backend for the Enterprise AI Security Gateway. The product UI is served by the independent React app in `../frontend`; this service is the API server.
 
 ## Overview
@@ -81,7 +83,16 @@ FILE_OCR_DEVICE=inherit
 
 The default admin is created only when `DEFAULT_ADMIN_PASSWORD` is non-empty and the configured username does not already exist.
 
+## User management audit
+
+The Users screen supports deleting local and Microsoft users. Deletion clears credentials and Microsoft identity bindings, rejects existing access tokens, and retains historical user IDs, files, chats and logs. Administrators cannot delete themselves; deleted usernames remain reserved and deleted accounts cannot be reactivated.
+
+`GET /api/logs/user-management` is admin-only and returns paginated login success/failure, user creation/deletion and successful password-change events with identity snapshots. Passwords, tokens and authorization codes are never included. See [user management audit and upgrade instructions](../docs/user-management-audit.md).
+
 ## Database Migrations
+
+The current head is `20260921_0003`, following the Microsoft authentication migration `20260921_0002`. Stop the API, run `uv run alembic upgrade head`, verify with `uv run alembic current`, then restart. Existing compatible `user_management_logs` tables are validated and reused without deleting their records; missing indexes are added. Do not use `stamp head` to bypass missing schema changes.
+
 
 Install dependencies and apply migrations from `backend/`:
 
