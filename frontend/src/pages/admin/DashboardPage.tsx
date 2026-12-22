@@ -1,7 +1,11 @@
 import { useEffect, useRef, useState } from "react";
-import { Activity, AlertTriangle, CheckCircle2, Circle, Eye, FileWarning, ShieldAlert } from "lucide-react";
+import { ChevronRight, Circle, X } from "lucide-react";
+import { PageTitle } from "../../components/PageTitle";
 import { apiFetch } from "../../api/client";
+import type { ConsoleScannersResponse, Scanner as ScannerStatus } from "../../api/types";
+import { useDemoAdmin } from "../../state/AuthContext";
 import { formatDateTime } from "../../utils/format";
+import { piiPlatforms } from "./rulePlatforms";
 
 type RequestWindowKey = "1h" | "6h" | "24h" | "7d" | "1m" | "3m" | "6m" | "1y";
 
@@ -75,20 +79,6 @@ type DashboardData = {
   }[];
 };
 
-type ScannerStatus = {
-  id: string;
-  name: string;
-  enabled: boolean;
-  available: boolean;
-  active: boolean;
-  detail: string;
-};
-
-type ConsoleScannersResponse = {
-  scanners: ScannerStatus[];
-  enabled_scanners: string[];
-};
-
 type Insight = {
   title: string;
   focus: string;
@@ -98,15 +88,39 @@ type Insight = {
 };
 
 const riskColors: Record<string, string> = {
-  prompt_injection: "#ef4444",
-  pii_or_secret: "#a855f7",
-  business_sensitive: "#f59e0b",
-  source_code: "#0ea5e9",
-  restricted_topic: "#14b8a6",
-  document_risk: "#8b5cf6",
-  manual_rejection: "#f43f5e",
-  other: "#64748b",
+  prompt_injection: "#c94b4b",
+  pii_or_secret: "#245fe0",
+  business_sensitive: "#d58b30",
+  source_code: "#248759",
+  restricted_topic: "#419ec5",
+  document_risk: "#7964ba",
+  manual_rejection: "#bf648b",
+  other: "#8290a5",
 };
+
+const categories: Record<string, [string, string]> = {
+  prompt_injection: ["提示注入", "尝试越狱、绕过系统策略或注入指令。"],
+  pii_or_secret: ["个人信息与凭据", "涉及个人信息、登录凭据、API 密钥或访问令牌。"],
+  business_sensitive: ["商务敏感", "涉及合同、价格、投标、产品规格或客户资料。"],
+  source_code: ["源代码", "涉及代码片段或内部实现细节。"],
+  restricted_topic: ["限制主题", "命中限制主题或企业内容策略。"],
+  document_risk: ["文件风险", "被安全策略拦截、需要复核或审核失败的文件。"],
+  manual_rejection: ["人工拒绝", "在审阅环节被拒绝的请求。"],
+  other: ["其他", "未归入上述类别的安全事件。"],
+};
+
+const useCaseTitles: Record<string, string> = {
+  sales_ops: "销售与合同", hr_ops: "人力与招聘", engineering: "研发与代码",
+  privacy_ops: "客户与个人信息", document_review: "文件审核",
+};
+
+const windowLabels: Record<RequestWindowKey, string> = {
+  "1h": "1 小时", "6h": "6 小时", "24h": "24 小时", "7d": "7 天",
+  "1m": "30 天", "3m": "90 天", "6m": "180 天", "1y": "1 年",
+};
+
+type ShowInsight = (insight: Insight, pin?: boolean) => void;
+type InsightEvents = { onInsight: ShowInsight; onLeave: () => void };
 
 type RiskCategoryDatum = {
   key: string;
@@ -117,12 +131,30 @@ type RiskCategoryDatum = {
 };
 
 export function DashboardPage() {
+  const demo = useDemoAdmin();
   const [dashboard, setDashboard] = useState<DashboardData | null>(null);
   const [scanners, setScanners] = useState<ScannerStatus[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [selectedWindow, setSelectedWindow] = useState<RequestWindowKey>("24h");
   const [insight, setInsight] = useState<Insight | null>(null);
   const hideTimer = useRef<number | null>(null);
+  const pinned = useRef(false);
+
+  function closeInsight() {
+    pinned.current = false;
+    setInsight(null);
+  }
+
+  useEffect(() => {
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === "Escape") closeInsight();
+    };
+    window.addEventListener("keydown", escape);
+    return () => {
+      window.removeEventListener("keydown", escape);
+      if (hideTimer.current) window.clearTimeout(hideTimer.current);
+    };
+  }, []);
 
   useEffect(() => {
     let alive = true;
@@ -135,37 +167,35 @@ export function DashboardPage() {
           return;
         }
         setDashboard(normalizeDashboardData(dashboardData));
-        setScanners(mapDashboardScanners(scannerData.scanners));
+        setScanners(mapDashboardScanners(scannerData, demo));
         setLoadError(null);
       })
       .catch((error: unknown) => {
         if (!alive) {
           return;
         }
-        setLoadError(error instanceof Error ? error.message : "Unable to load dashboard data.");
+        setLoadError(!demo && error instanceof Error ? error.message : "无法加载安全驾驶舱数据。");
       });
     return () => {
       alive = false;
     };
-  }, []);
-
-  if (loadError) {
-    return (
-      <div className="dashboard-panel">
-        <p className="eyebrow">Dashboard unavailable</p>
-        <h2>Unable to load AI Security Guardrail Dashboard</h2>
-        <p className="muted">{loadError}</p>
-      </div>
-    );
-  }
+  }, [demo]);
 
   if (!dashboard) {
-    return <div className="screen-loader">Loading dashboard...</div>;
+    return (
+      <>
+        <PageTitle title="安全驾驶舱" />
+        {loadError ? <p className="error-text" role="alert">{loadError}</p> :
+          <div className="panel muted" role="status">正在加载安全数据…</div>}
+      </>
+    );
   }
 
   const selectedPosture = dashboard.request_windows.find((item) => item.key === selectedWindow) ?? dashboard.request_windows[0];
 
-  const showInsight = (nextInsight: Insight) => {
+  const showInsight: ShowInsight = (nextInsight, pin = false) => {
+    if (pinned.current && !pin) return;
+    pinned.current = pin;
     if (hideTimer.current) {
       window.clearTimeout(hideTimer.current);
     }
@@ -173,6 +203,7 @@ export function DashboardPage() {
   };
 
   const scheduleHide = () => {
+    if (pinned.current) return;
     if (hideTimer.current) {
       window.clearTimeout(hideTimer.current);
     }
@@ -185,81 +216,62 @@ export function DashboardPage() {
     }
   };
 
+  const events = { onInsight: showInsight, onLeave: scheduleHide };
   return (
-    <div className="admin-dashboard">
-      <DashboardHeader scanners={scanners} onInsight={showInsight} onLeave={scheduleHide} />
-      <RiskPosturePanel
-        selected={selectedPosture}
-        windows={dashboard.request_windows}
-        onSelect={setSelectedWindow}
-        onInsight={showInsight}
-        onLeave={scheduleHide}
-      />
-      <MetricGrid data={dashboard} onInsight={showInsight} onLeave={scheduleHide} />
-      <section className="dashboard-primary-grid">
-        <RiskIntelligencePanel data={dashboard} onInsight={showInsight} onLeave={scheduleHide} />
-        <div className="dashboard-stack">
-          <DailySecurityTrend data={dashboard} onInsight={showInsight} onLeave={scheduleHide} />
-          <DailyRiskCards data={dashboard} onInsight={showInsight} onLeave={scheduleHide} />
-        </div>
-      </section>
-      <section className="dashboard-secondary-grid">
-        <UseCaseGrid data={dashboard.use_cases} onInsight={showInsight} onLeave={scheduleHide} />
-        <RiskUserList users={dashboard.top_risk_users} onInsight={showInsight} onLeave={scheduleHide} />
-      </section>
-      <section className="dashboard-secondary-grid">
-        <WeeklyTrend data={dashboard} onInsight={showInsight} onLeave={scheduleHide} />
-        <GovernanceList data={dashboard} onInsight={showInsight} onLeave={scheduleHide} />
-      </section>
-      <section className="dashboard-secondary-grid">
-        <ManagementActions data={dashboard} onInsight={showInsight} onLeave={scheduleHide} />
-        <IncidentFeed incidents={dashboard.incidents} onInsight={showInsight} onLeave={scheduleHide} />
-      </section>
-      <InsightDetailPanel insight={insight} onEnter={holdPanel} onLeave={scheduleHide} />
-    </div>
-  );
-}
-
-export function PageTitle({ title, subtitle }: { title: string; subtitle: string }) {
-  return (
-    <header className="workspace-header">
-      <div>
-        <p className="eyebrow">Admin</p>
-        <h1>{title}</h1>
-        <p className="muted">{subtitle}</p>
+    <>
+      <PageTitle title="安全驾驶舱" subtitle="查看网关请求、风险事件与检测规则运行状态" />
+      <div className="admin-dashboard">
+        <ScannerStatusGrid scanners={scanners} {...events} />
+        <RiskPosturePanel
+          selected={selectedPosture}
+          windows={dashboard.request_windows}
+          onSelect={(key) => {
+            pinned.current = false;
+            setSelectedWindow(key);
+          }}
+          {...events}
+        />
+        <MetricGrid data={dashboard} {...events} />
+        <section className="dashboard-primary-grid">
+          <div className="dashboard-stack">
+            <DailySecurityTrend data={dashboard} {...events} />
+            <DailyRiskCards data={dashboard} {...events} />
+          </div>
+          <RiskIntelligencePanel data={dashboard} {...events} />
+        </section>
+        <section className="dashboard-secondary-grid">
+          <UseCaseGrid data={dashboard.use_cases} {...events} />
+          <RiskUserList users={dashboard.top_risk_users} {...events} />
+        </section>
+        <section className="dashboard-secondary-grid">
+          <WeeklyTrend data={dashboard} {...events} />
+          <GovernanceList data={dashboard} {...events} />
+        </section>
+        <section className="dashboard-secondary-grid">
+          <ManagementActions data={dashboard} {...events} />
+          <IncidentFeed incidents={dashboard.incidents} {...events} />
+        </section>
+        <InsightDetailPanel insight={insight} onEnter={holdPanel} onLeave={scheduleHide} onClose={closeInsight} />
       </div>
-    </header>
+    </>
   );
 }
 
-function DashboardHeader({ scanners, onInsight, onLeave }: { scanners: ScannerStatus[]; onInsight: (insight: Insight) => void; onLeave: () => void }) {
+function ScannerStatusGrid({ scanners, onInsight, onLeave }: { scanners: ScannerStatus[] } & InsightEvents) {
   return (
-    <header className="dashboard-header">
-      <div className="dashboard-header-copy">
-        <p className="eyebrow">Executive Oversight</p>
-        <h1>AI Security Guardrail Dashboard</h1>
-        <p className="muted">面向管理层的实时风险态势：请求量、拦截、复核、文档风险、高风险用户和审计证据集中呈现。</p>
-      </div>
-      <ScannerStatusGrid scanners={scanners} onInsight={onInsight} onLeave={onLeave} />
-    </header>
-  );
-}
-
-function ScannerStatusGrid({ scanners, onInsight, onLeave }: { scanners: ScannerStatus[]; onInsight: (insight: Insight) => void; onLeave: () => void }) {
-  return (
-    <div className="scanner-status-grid" aria-label="Scanner statuses">
+    <div className="scanner-status-grid" aria-label="检测规则运行状态">
       {scanners.map((scanner) => {
         const status = getScannerStatus(scanner);
         return (
           <button
             key={scanner.id}
             className={`scanner-status-card ${status.toLowerCase()}`}
-            onClick={() => onInsight(scannerInsight(scanner))}
+            onClick={() => onInsight(scannerInsight(scanner), true)}
             onMouseEnter={() => onInsight(scannerInsight(scanner))}
             onMouseLeave={onLeave}
           >
             <span>{scanner.name}</span>
-            <strong><Circle size={9} fill="currentColor" />{status}</strong>
+            <strong><Circle size={6} fill="currentColor" />{scannerLabels[status]}</strong>
           </button>
         );
       })}
@@ -277,59 +289,57 @@ function RiskPosturePanel({
   selected: DashboardData["request_windows"][number];
   windows: DashboardData["request_windows"];
   onSelect: (key: RequestWindowKey) => void;
-  onInsight: (insight: Insight) => void;
-  onLeave: () => void;
-}) {
+} & InsightEvents) {
   const posture = getRiskPosture(selected);
   return (
-    <section
-      className={`risk-posture-panel ${posture.className}`}
-      onMouseEnter={() => onInsight(windowInsight(selected))}
-      onMouseLeave={onLeave}
-    >
-      <div className="posture-tabs" role="tablist" aria-label="Request time window">
-        {windows.map((windowItem) => (
-          <button
-            key={windowItem.key}
-            className={windowItem.key === selected.key ? "active" : ""}
-            onClick={() => {
-              onSelect(windowItem.key);
-              onInsight(windowInsight(windowItem));
-            }}
-          >
-            {windowItem.label}
-          </button>
-        ))}
-      </div>
-      <div className="posture-summary">
-        <div>
-          <span>{posture.label}</span>
-          <strong>Monitoring {formatNumber(selected.total)} requests / {selected.requests_per_minute} req/min</strong>
+    <section className={`risk-posture-panel ${posture.className}`}>
+      <div className="panel-title-row">
+        <h2>请求监测</h2>
+        <div className="posture-tabs" role="group" aria-label="请求监测时段">
+          {windows.map((windowItem) => (
+            <button
+              key={windowItem.key}
+              aria-pressed={windowItem.key === selected.key}
+              onClick={() => {
+                onSelect(windowItem.key);
+                onInsight(windowInsight(windowItem));
+              }}
+              onMouseLeave={onLeave}
+            >
+              {windowLabels[windowItem.key]}
+            </button>
+          ))}
         </div>
-        <div>
-          <span>Risk Signals</span>
-          <strong>{formatNumber(selected.risk_count)} risks detected</strong>
-        </div>
-        <MiniSparkline points={selected.sparkline} color={posture.color} width={190} height={54} />
       </div>
+      <button
+        className="posture-summary"
+        onClick={() => onInsight(windowInsight(selected), true)}
+        onMouseEnter={() => onInsight(windowInsight(selected))}
+        onMouseLeave={onLeave}
+      >
+        <span>请求量<strong>{formatNumber(selected.total)}</strong></span>
+        <span>每分钟请求<strong>{selected.requests_per_minute}</strong></span>
+        <span>风险请求<strong>{formatNumber(selected.risk_count)}<small>{posture.label}</small></strong></span>
+        <MiniSparkline points={selected.sparkline} color="var(--blue)" width={220} height={54} />
+      </button>
     </section>
   );
 }
 
-function MetricGrid({ data, onInsight, onLeave }: { data: DashboardData; onInsight: (insight: Insight) => void; onLeave: () => void }) {
+function MetricGrid({ data, onInsight, onLeave }: { data: DashboardData } & InsightEvents) {
   const metrics = [
-    { label: "Requests", value: data.total_requests, help: "Total traffic processed by guardrails.", color: "#0ea5e9" },
-    { label: "Blocked", value: data.blocked_requests, help: "Requests stopped before model delivery.", color: "#ef4444" },
-    { label: "Needs Review", value: data.review_required_requests, help: "Requests waiting for human confirmation.", color: "#f59e0b" },
-    { label: "PII Hits", value: data.pii_requests, help: "Privacy entities detected or masked.", color: "#a855f7" },
-    { label: "Business Sensitive", value: data.business_sensitive_requests, help: "Commercially sensitive content matches.", color: "#f59e0b" },
-    { label: "Confirmed Sends", value: data.confirmed_sensitive_sends, help: "Sensitive sends released after confirmation.", color: "#6366f1" },
-    { label: "Active Users", value: data.active_users, help: "Distinct users with recent activity.", color: "#10b981" },
-    { label: "High-risk Files", value: data.governance.high_risk_files, help: "Uploaded files requiring investigation.", color: "#f43f5e" },
+    { label: "请求总量", value: data.total_requests, help: "网关扫描的请求总数。" },
+    { label: "已拦截", value: data.blocked_requests, help: "包含安全策略拦截和人工拒绝的请求。" },
+    { label: "待确认", value: data.review_required_requests, help: "等待用户确认后才能发送的请求。" },
+    { label: "个人信息", value: data.pii_requests, help: "检测到个人信息或敏感数据的请求。" },
+    { label: "商务敏感", value: data.business_sensitive_requests, help: "命中商务敏感内容的请求。" },
+    { label: "确认发送", value: data.confirmed_sensitive_sends, help: "用户完成确认后已发送的请求。" },
+    { label: "活跃用户", value: data.active_users, help: "有聊天或文件上传记录的用户，按账号去重。" },
+    { label: "高风险文件", value: data.governance.high_risk_files, help: "上传文件中风险等级为高的文件数量。" },
   ];
 
   return (
-    <section className="dashboard-metric-grid">
+    <section className="dashboard-metric-grid" aria-label="累计数据">
       {metrics.map((metric) => (
         <MetricCard
           key={metric.label}
@@ -347,68 +357,60 @@ function MetricCard({
   onInsight,
   onLeave,
 }: {
-  metric: { label: string; value: number; help: string; color: string };
-  onInsight: (insight: Insight) => void;
-  onLeave: () => void;
-}) {
+  metric: { label: string; value: number; help: string };
+} & InsightEvents) {
   const insight = {
     title: metric.label,
-    focus: "KPI Metric",
+    focus: "累计数据",
     summary: metric.help,
     relatedCount: metric.value,
-    details: ["Compared against recent operating baseline.", "Click-through target can map to filtered logs when API is connected.", `Signal color: ${metric.color}`],
+    details: ["统计范围为后端返回的全部记录，不随请求监测时段变化。"],
   };
   return (
-    <button className="dashboard-metric-card" onClick={() => onInsight(insight)} onMouseEnter={() => onInsight(insight)} onMouseLeave={onLeave}>
-      <span className="metric-dot" style={{ backgroundColor: metric.color }} />
+    <button className="dashboard-metric-card" onClick={() => onInsight(insight, true)} onMouseEnter={() => onInsight(insight)} onMouseLeave={onLeave}>
       <span>{metric.label}</span>
       <strong>{formatNumber(metric.value)}</strong>
-      <em>{metric.help}</em>
     </button>
   );
 }
 
-function RiskIntelligencePanel({ data, onInsight, onLeave }: { data: DashboardData; onInsight: (insight: Insight) => void; onLeave: () => void }) {
+function RiskIntelligencePanel({ data, onInsight, onLeave }: { data: DashboardData } & InsightEvents) {
   const riskCategoryData = buildRiskCategoryData(data);
   return (
     <section className="risk-intelligence-panel">
-      <div className="panel-title-row">
-        <div>
-          <p className="eyebrow">Risk Intelligence</p>
-          <h2>Top categories and 24h movement</h2>
-        </div>
-        <ShieldAlert size={22} />
-      </div>
+      <div className="panel-title-row"><h2>风险分布</h2></div>
       <div className="risk-intelligence-grid">
-        <div>
-          <h3>Top Risk Categories</h3>
+        <div className="risk-mix">
           <DonutChart data={riskCategoryData} onInsight={onInsight} onLeave={onLeave} />
           <div className="risk-category-list">
+            {!riskCategoryData.length && <p className="muted">暂无风险命中记录</p>}
             {riskCategoryData.map((item) => (
               <button
                 key={item.key}
-                onClick={() => onInsight(riskCategoryInsight(item))}
+                onClick={() => onInsight(riskCategoryInsight(item), true)}
                 onMouseEnter={() => onInsight(riskCategoryInsight(item))}
                 onMouseLeave={onLeave}
               >
                 <span style={{ backgroundColor: riskColors[item.key] ?? riskColors.other }} />
                 <strong>{item.label}</strong>
-                <em>{item.value}%</em>
+                <em>{formatShare(item.value)}</em>
               </button>
             ))}
           </div>
         </div>
         <div>
-          <h3>Risk Trend (Last 24h)</h3>
+          <h3>近 24 小时风险趋势</h3>
+          {!data.intervention_trend.length && <p className="muted">近 24 小时暂无记录</p>}
           <div className="multi-sparkline-list">
             {data.intervention_trend.map((series) => (
               <button
                 key={series.key}
-                onClick={() => onInsight(interventionTrendInsight(series))}
-                onMouseEnter={() => onInsight(interventionTrendInsight(series))}
+                onClick={() => onInsight(seriesInsight(series.label, series.points, "近 24 小时风险趋势"), true)}
+                onMouseEnter={() => onInsight(seriesInsight(series.label, series.points, "近 24 小时风险趋势"))}
                 onMouseLeave={onLeave}
               >
                 <span>{series.label}</span>
+                <strong>{formatNumber(series.points.reduce((sum, value) => sum + value, 0))}</strong>
                 <MiniSparkline points={series.points} color={seriesColor(series.key)} width={210} height={40} />
               </button>
             ))}
@@ -425,15 +427,14 @@ function DonutChart({
   onLeave,
 }: {
   data: RiskCategoryDatum[];
-  onInsight: (insight: Insight) => void;
-  onLeave: () => void;
-}) {
+} & InsightEvents) {
   const radius = 42;
   const circumference = 2 * Math.PI * radius;
+  const total = data.reduce((sum, item) => sum + item.count, 0);
   let offset = 0;
   return (
-    <svg className="donut-chart" viewBox="0 0 120 120" role="img" aria-label="Risk category donut chart">
-      <circle cx="60" cy="60" r={radius} fill="none" stroke="rgba(255,255,255,0.12)" strokeWidth="18" />
+    <svg className="donut-chart" viewBox="0 0 120 120" role="img" aria-label={`风险分布，合计 ${formatNumber(total)} 次`}>
+      <circle cx="60" cy="60" r={radius} fill="none" stroke="var(--line)" strokeWidth="14" />
       {data.map((item) => {
         const dash = (item.value / 100) * circumference;
         const segment = (
@@ -444,11 +445,12 @@ function DonutChart({
             r={radius}
             fill="none"
             stroke={riskColors[item.key] ?? riskColors.other}
+            transform="rotate(-90 60 60)"
             strokeDasharray={`${dash} ${circumference - dash}`}
             strokeDashoffset={-offset}
             strokeLinecap="butt"
-            strokeWidth="18"
-            onClick={() => onInsight(riskCategoryInsight(item))}
+            strokeWidth="14"
+            onClick={() => onInsight(riskCategoryInsight(item), true)}
             onMouseEnter={() => onInsight(riskCategoryInsight(item))}
             onMouseLeave={onLeave}
           />
@@ -456,34 +458,28 @@ function DonutChart({
         offset += dash;
         return segment;
       })}
-      <text x="60" y="56" textAnchor="middle">100%</text>
-      <text x="60" y="72" textAnchor="middle">risk mix</text>
+      <text x="60" y="58" textAnchor="middle" fontSize={total > 9999 ? 13 : 18}>{formatNumber(total)}</text>
+      <text x="60" y="76" textAnchor="middle" fontSize="10">风险命中</text>
     </svg>
   );
 }
 
-function DailySecurityTrend({ data, onInsight, onLeave }: { data: DashboardData; onInsight: (insight: Insight) => void; onLeave: () => void }) {
+function DailySecurityTrend({ data, onInsight, onLeave }: { data: DashboardData } & InsightEvents) {
   const series = [
-    { key: "total", label: "Requests", color: "#0ea5e9", values: data.trend.map((point) => point.total) },
-    { key: "blocked", label: "Blocked", color: "#ef4444", values: data.trend.map((point) => point.blocked) },
-    { key: "needs_review", label: "Needs Review", color: "#f59e0b", values: data.trend.map((point) => point.needs_review) },
+    { key: "total", label: "请求量", color: "var(--blue)", values: data.trend.map((point) => point.total) },
+    { key: "blocked", label: "已拦截", color: "#c94b4b", values: data.trend.map((point) => point.blocked) },
+    { key: "needs_review", label: "需复核", color: "#d58b30", values: data.trend.map((point) => point.needs_review) },
   ];
   return (
     <section className="dashboard-panel">
-      <div className="panel-title-row">
-        <div>
-          <p className="eyebrow">Daily Security Trend</p>
-          <h2>Requests, blocks, and reviews by day</h2>
-        </div>
-        <Activity size={22} />
-      </div>
+      <div className="panel-title-row"><h2>近 14 天请求趋势</h2></div>
       <LineTrendChart trend={data.trend} series={series} onInsight={onInsight} onLeave={onLeave} />
       <div className="chart-legend">
         {series.map((item) => (
           <button
             key={item.key}
-            onClick={() => onInsight(lineSeriesInsight(item))}
-            onMouseEnter={() => onInsight(lineSeriesInsight(item))}
+            onClick={() => onInsight(seriesInsight(item.label, item.values, "近 14 天请求趋势"), true)}
+            onMouseEnter={() => onInsight(seriesInsight(item.label, item.values, "近 14 天请求趋势"))}
             onMouseLeave={onLeave}
           >
             <span style={{ backgroundColor: item.color }} />
@@ -503,21 +499,34 @@ function LineTrendChart({
 }: {
   trend: DashboardData["trend"];
   series: { key: string; label: string; color: string; values: number[] }[];
-  onInsight: (insight: Insight) => void;
-  onLeave: () => void;
-}) {
-  const width = 720;
+} & InsightEvents) {
+  const chart = useRef<SVGSVGElement>(null);
+  const [width, setWidth] = useState(560);
+  useEffect(() => {
+    if (!chart.current || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(([entry]) => setWidth(Math.max(180, Math.floor(entry.contentRect.width))));
+    observer.observe(chart.current);
+    return () => observer.disconnect();
+  }, []);
   const height = 220;
-  const padding = 28;
-  const max = Math.max(1, ...series.flatMap((item) => item.values));
-  const xFor = (index: number) => padding + (index * (width - padding * 2)) / (trend.length - 1);
-  const yFor = (value: number) => height - padding - (value / max) * (height - padding * 2);
+  const max = Math.max(4, Math.ceil(Math.max(...series.flatMap((item) => item.values)) / 4) * 4);
+  const left = formatNumber(max).length * 7 + 10;
+  const xFor = (index: number) => left + index * (width - left - 20) / Math.max(trend.length - 1, 1);
+  const yFor = (value: number) => height - 30 - (value / max) * (height - 44);
+  const every = Math.max(1, Math.ceil((trend.length - 1) * 46 / (width - left - 20)));
 
   return (
-    <svg className="line-trend-chart" viewBox={`0 0 ${width} ${height}`} role="img" aria-label="Fourteen day request trend">
-      {[0, 1, 2, 3].map((tick) => (
-        <line key={tick} x1={padding} x2={width - padding} y1={padding + tick * 45} y2={padding + tick * 45} />
-      ))}
+    <svg className="line-trend-chart" ref={chart} viewBox={`0 0 ${width} ${height}`} role="img" aria-label="近 14 天请求量、拦截与复核趋势">
+      {[0, 1, 2, 3, 4].map((tick) => {
+        const value = tick * max / 4;
+        const y = yFor(value);
+        return (
+          <g key={tick}>
+            <text x={left - 10} y={y + 4} textAnchor="end">{formatNumber(value)}</text>
+            <line x1={left} x2={width - 20} y1={y} y2={y} />
+          </g>
+        );
+      })}
       {series.map((item) => (
         <path
           key={item.key}
@@ -526,7 +535,7 @@ function LineTrendChart({
           stroke={item.color}
           strokeLinecap="round"
           strokeLinejoin="round"
-          strokeWidth={item.key === "total" ? 3 : 2.4}
+          strokeWidth={item.key === "total" ? 2.5 : 2}
         />
       ))}
       {trend.map((point, index) => (
@@ -536,21 +545,21 @@ function LineTrendChart({
               key={item.key}
               cx={xFor(index)}
               cy={yFor(item.values[index])}
-              r={4.5}
+              r={3.3}
               fill={item.color}
-              onClick={() => onInsight(linePointInsight(point, item))}
+              onClick={() => onInsight(linePointInsight(point, item), true)}
               onMouseEnter={() => onInsight(linePointInsight(point, item))}
               onMouseLeave={onLeave}
             />
           ))}
-          {index % 2 === 0 && <text x={xFor(index)} y={height - 6} textAnchor="middle">{point.label.slice(4)}</text>}
+          {(trend.length - 1 - index) % every === 0 && <text x={xFor(index)} y={height - 6} textAnchor="middle">{point.label}</text>}
         </g>
       ))}
     </svg>
   );
 }
 
-function DailyRiskCards({ data, onInsight, onLeave }: { data: DashboardData; onInsight: (insight: Insight) => void; onLeave: () => void }) {
+function DailyRiskCards({ data, onInsight, onLeave }: { data: DashboardData } & InsightEvents) {
   const trendByKey = new Map(data.intervention_trend.map((series) => [series.key, series.points]));
   const blockedPoints = data.trend.map((point) => point.blocked);
   const piiPoints = trendByKey.get("pii_or_secret") ?? trendByKey.get("pii") ?? zeroLike(blockedPoints);
@@ -558,25 +567,27 @@ function DailyRiskCards({ data, onInsight, onLeave }: { data: DashboardData; onI
   const promptPoints = trendByKey.get("prompt_injection") ?? trendByKey.get("prompt") ?? zeroLike(blockedPoints);
   const promptCount = data.intervention_types.find((item) => item.key === "prompt_injection")?.count ?? promptPoints.reduce((sum, value) => sum + value, 0);
   const cards = [
-    { label: "Blocked Requests", value: data.blocked_requests, points: blockedPoints, color: "#ef4444" },
-    { label: "PII Detections", value: data.pii_requests, points: piiPoints, color: "#a855f7" },
-    { label: "Business-Sensitive", value: data.business_sensitive_requests, points: businessPoints, color: "#f59e0b" },
-    { label: "Prompt Injections", value: promptCount, points: promptPoints, color: "#ef4444" },
+    { label: "拦截请求", period: "近 14 天", value: data.blocked_requests, points: blockedPoints, color: "#c94b4b" },
+    { label: "个人信息", value: data.pii_requests, period: "近 24 小时", points: piiPoints, color: "var(--blue)" },
+    { label: "商务敏感", value: data.business_sensitive_requests, period: "近 24 小时", points: businessPoints, color: "#d58b30" },
+    { label: "提示注入", value: promptCount, period: "近 24 小时", points: promptPoints, color: "#c94b4b" },
   ];
 
   return (
-    <section className="daily-risk-grid">
+    <section className="daily-risk-grid" aria-label="风险累计与近期变化">
       {cards.map((card) => (
         <button
           key={card.label}
           className="daily-risk-card"
-          onClick={() => onInsight(dailyRiskInsight(card))}
+          onClick={() => onInsight(dailyRiskInsight(card), true)}
           onMouseEnter={() => onInsight(dailyRiskInsight(card))}
           onMouseLeave={onLeave}
         >
           <span>{card.label}</span>
           <strong>{formatNumber(card.value)}</strong>
-          <em className={deltaPercent(card.points) >= 0 ? "delta-up" : "delta-down"}>{deltaPercent(card.points) >= 0 ? "+" : ""}{deltaPercent(card.points)}%</em>
+          <em className={deltaPercent(card.points) > 0 ? "delta-up" : deltaPercent(card.points) < 0 ? "delta-down" : ""}>
+            {deltaLabel(card.points)}
+          </em>
           <MiniSparkline points={card.points} color={card.color} width={142} height={38} />
         </button>
       ))}
@@ -584,31 +595,25 @@ function DailyRiskCards({ data, onInsight, onLeave }: { data: DashboardData; onI
   );
 }
 
-function UseCaseGrid({ data, onInsight, onLeave }: { data: DashboardData["use_cases"]; onInsight: (insight: Insight) => void; onLeave: () => void }) {
+function UseCaseGrid({ data, onInsight, onLeave }: { data: DashboardData["use_cases"] } & InsightEvents) {
   return (
     <section className="dashboard-panel">
-      <div className="panel-title-row">
-        <div>
-          <p className="eyebrow">Guardrail Use Cases</p>
-          <h2>Business workflows under protection</h2>
-        </div>
-        <CheckCircle2 size={22} />
-      </div>
+      <div className="panel-title-row"><h2>业务场景</h2></div>
       <div className="use-case-grid">
+        {!data.length && <p className="empty-state">暂无业务数据</p>}
         {data.map((item) => (
           <button
             key={item.key}
             className="use-case-card"
-            onClick={() => onInsight(useCaseInsight(item))}
+            onClick={() => onInsight(useCaseInsight(item), true)}
             onMouseEnter={() => onInsight(useCaseInsight(item))}
             onMouseLeave={onLeave}
           >
-            <strong>{item.title}</strong>
-            <span>{item.description}</span>
+            <span><strong>{item.title}</strong><small>{item.description}</small></span>
             <dl>
-              <dt>Total</dt><dd>{formatNumber(item.total)}</dd>
-              <dt>Blocked</dt><dd>{item.blocked}</dd>
-              <dt>Review</dt><dd>{item.review_needed}</dd>
+              <dt>总数</dt><dd>{formatNumber(item.total)}</dd>
+              <dt>拦截</dt><dd>{item.blocked}</dd>
+              <dt>复核</dt><dd>{item.review_needed}</dd>
             </dl>
           </button>
         ))}
@@ -617,27 +622,21 @@ function UseCaseGrid({ data, onInsight, onLeave }: { data: DashboardData["use_ca
   );
 }
 
-function RiskUserList({ users, onInsight, onLeave }: { users: DashboardData["top_risk_users"]; onInsight: (insight: Insight) => void; onLeave: () => void }) {
+function RiskUserList({ users, onInsight, onLeave }: { users: DashboardData["top_risk_users"] } & InsightEvents) {
   return (
     <section className="dashboard-panel">
-      <div className="panel-title-row">
-        <div>
-          <p className="eyebrow">High-Risk User Focus</p>
-          <h2>Ranked by event concentration</h2>
-        </div>
-        <Eye size={22} />
-      </div>
+      <div className="panel-title-row"><h2>用户风险排行</h2></div>
       <div className="risk-user-list">
+        {!users.length && <p className="empty-state">暂无用户风险记录</p>}
         {users.map((user, index) => (
           <button
             key={user.username}
-            onClick={() => onInsight(userInsight(user))}
+            onClick={() => onInsight(userInsight(user), true)}
             onMouseEnter={() => onInsight(userInsight(user))}
             onMouseLeave={onLeave}
           >
             <span className="rank">#{index + 1}</span>
-            <strong>{user.username}</strong>
-            <span>Blocked {user.blocked_events} / Review {user.review_events} / Files {user.file_uploads}</span>
+            <span><strong>{user.username}</strong><small>拦截 {user.blocked_events} · 复核 {user.review_events} · 文件 {user.file_uploads}</small></span>
             <em>{user.total_events}</em>
           </button>
         ))}
@@ -646,30 +645,32 @@ function RiskUserList({ users, onInsight, onLeave }: { users: DashboardData["top
   );
 }
 
-function WeeklyTrend({ data, onInsight, onLeave }: { data: DashboardData; onInsight: (insight: Insight) => void; onLeave: () => void }) {
+function WeeklyTrend({ data, onInsight, onLeave }: { data: DashboardData } & InsightEvents) {
   const week = data.trend.slice(-7);
+  const maximum = Math.max(1, ...week.map((day) => day.total));
   return (
     <section className="dashboard-panel">
-      <div className="panel-title-row">
-        <div>
-          <p className="eyebrow">Weekly Trend</p>
-          <h2>Daily total scans, blocked, review</h2>
-        </div>
+      <div className="panel-title-row"><h2>近 7 天安全扫描</h2></div>
+      <div className="chart-legend">
+        <span><i style={{ backgroundColor: "var(--blue)" }} />请求量</span>
+        <span><i style={{ backgroundColor: "#c94b4b" }} />已拦截</span>
+        <span><i style={{ backgroundColor: "#d58b30" }} />需复核</span>
       </div>
       <div className="weekly-bars">
         {week.map((day) => (
           <button
             key={day.label}
-            onClick={() => onInsight(weeklyInsight(day))}
+            aria-label={`${day.label} 请求 ${day.total}，拦截 ${day.blocked}，复核 ${day.needs_review}`}
+            onClick={() => onInsight(weeklyInsight(day), true)}
             onMouseEnter={() => onInsight(weeklyInsight(day))}
             onMouseLeave={onLeave}
           >
             <div>
-              <span style={{ height: `${Math.max(18, day.total / 22)}px` }} />
-              <span style={{ height: `${Math.max(10, day.blocked * 2.2)}px` }} />
-              <span style={{ height: `${Math.max(10, day.needs_review * 1.5)}px` }} />
+              <span style={{ height: `${day.total * 100 / maximum}%` }} />
+              <span style={{ height: `${day.blocked * 100 / maximum}%` }} />
+              <span style={{ height: `${day.needs_review * 100 / maximum}%` }} />
             </div>
-            <strong>{day.label.slice(4)}</strong>
+            <strong>{day.label}</strong>
           </button>
         ))}
       </div>
@@ -677,28 +678,23 @@ function WeeklyTrend({ data, onInsight, onLeave }: { data: DashboardData; onInsi
   );
 }
 
-function GovernanceList({ data, onInsight, onLeave }: { data: DashboardData; onInsight: (insight: Insight) => void; onLeave: () => void }) {
+function GovernanceList({ data, onInsight, onLeave }: { data: DashboardData } & InsightEvents) {
   const items = [
-    { label: "Scanner coverage", value: `${data.governance.active_scanners}/${data.governance.total_scanners}`, count: data.governance.active_scanners, summary: "Enabled and available scanners protecting the gateway." },
-    { label: "Configured providers", value: data.governance.configured_providers, count: data.governance.configured_providers, summary: "Model providers configured for controlled access." },
-    { label: "Prompt audit logs", value: formatNumber(data.governance.audit_logs), count: data.governance.audit_logs, summary: "All prompt decisions available for review." },
-    { label: "Reviewed uploads", value: formatNumber(data.governance.uploaded_files), count: data.governance.uploaded_files, summary: "Files processed by document review controls." },
-    { label: "High-risk documents", value: data.governance.high_risk_files, count: data.governance.high_risk_files, summary: "Files carrying elevated policy or data leakage risk." },
+    { label: "运行中 / 全部检测规则", value: `${data.governance.active_scanners}/${data.governance.total_scanners}`, count: data.governance.active_scanners, summary: "已启用且可用的检测规则数量与检测规则总数。" },
+    { label: "已配置提供商", value: data.governance.configured_providers, count: data.governance.configured_providers, summary: "已配置访问凭据的模型提供商。" },
+    { label: "对话审计记录", value: formatNumber(data.governance.audit_logs), count: data.governance.audit_logs, summary: "记录了请求及安全策略的处理结果。" },
+    { label: "上传文件", value: formatNumber(data.governance.uploaded_files), count: data.governance.uploaded_files, summary: "进入网关文件审核流程的上传文件。" },
+    { label: "高风险文件", value: data.governance.high_risk_files, count: data.governance.high_risk_files, summary: "文件审核中被标记为高风险的文件。" },
   ];
 
   return (
     <section className="dashboard-panel">
-      <div className="panel-title-row">
-        <div>
-          <p className="eyebrow">Governance Posture</p>
-          <h2>Control coverage and audit readiness</h2>
-        </div>
-      </div>
+      <div className="panel-title-row"><h2>网关运行概况</h2></div>
       <div className="governance-list">
         {items.map((item) => (
           <button
             key={item.label}
-            onClick={() => onInsight(governanceInsight(item))}
+            onClick={() => onInsight(governanceInsight(item), true)}
             onMouseEnter={() => onInsight(governanceInsight(item))}
             onMouseLeave={onLeave}
           >
@@ -711,27 +707,22 @@ function GovernanceList({ data, onInsight, onLeave }: { data: DashboardData; onI
   );
 }
 
-function ManagementActions({ data, onInsight, onLeave }: { data: DashboardData; onInsight: (insight: Insight) => void; onLeave: () => void }) {
+function ManagementActions({ data, onInsight, onLeave }: { data: DashboardData } & InsightEvents) {
   const actions = buildManagementActions(data);
   return (
     <section className="dashboard-panel">
-      <div className="panel-title-row">
-        <div>
-          <p className="eyebrow">Management Actions</p>
-          <h2>Recommended next controls</h2>
-        </div>
-        <AlertTriangle size={22} />
-      </div>
+      <div className="panel-title-row"><h2>处理建议</h2></div>
       <div className="action-list">
         {actions.map((action) => (
           <button
             key={action.title}
-            onClick={() => onInsight(action)}
+            onClick={() => onInsight(action, true)}
             onMouseEnter={() => onInsight(action)}
             onMouseLeave={onLeave}
           >
             <strong>{action.title}</strong>
             <span>{action.summary}</span>
+            <ChevronRight size={15} aria-hidden="true" />
           </button>
         ))}
       </div>
@@ -739,26 +730,21 @@ function ManagementActions({ data, onInsight, onLeave }: { data: DashboardData; 
   );
 }
 
-function IncidentFeed({ incidents, onInsight, onLeave }: { incidents: DashboardData["incidents"]; onInsight: (insight: Insight) => void; onLeave: () => void }) {
+function IncidentFeed({ incidents, onInsight, onLeave }: { incidents: DashboardData["incidents"] } & InsightEvents) {
   return (
     <section className="dashboard-panel">
-      <div className="panel-title-row">
-        <div>
-          <p className="eyebrow">Incident Feed</p>
-          <h2>Latest audit evidence</h2>
-        </div>
-        <FileWarning size={22} />
-      </div>
+      <div className="panel-title-row"><h2>最近安全事件</h2></div>
       <div className="incident-feed">
-        {incidents.map((incident) => (
+        {!incidents.length && <p className="empty-state">暂无安全事件</p>}
+        {incidents.map((incident, index) => (
           <button
-            key={`${incident.title}-${incident.created_at}`}
+            key={`${incident.title}-${incident.created_at}-${index}`}
             className={`severity-${incident.severity}`}
-            onClick={() => onInsight(incidentInsight(incident))}
+            onClick={() => onInsight(incidentInsight(incident), true)}
             onMouseEnter={() => onInsight(incidentInsight(incident))}
             onMouseLeave={onLeave}
           >
-            <span>{incident.channel} / {incident.status}</span>
+            <span>{channelLabel[incident.channel]} · {statusLabel[incident.status] || incident.status}</span>
             <strong>{incident.title}</strong>
             <em>{incident.summary}</em>
             <small>{incident.actor} · {formatDateTime(incident.created_at)}</small>
@@ -769,23 +755,18 @@ function IncidentFeed({ incidents, onInsight, onLeave }: { incidents: DashboardD
   );
 }
 
-function InsightDetailPanel({ insight, onEnter, onLeave }: { insight: Insight | null; onEnter: () => void; onLeave: () => void }) {
-  if (!insight) {
-    return null;
-  }
+function InsightDetailPanel({ insight, onEnter, onLeave, onClose }: { insight: Insight | null; onEnter: () => void; onLeave: () => void; onClose: () => void }) {
+  if (!insight) return null;
 
   return (
-    <aside className="insight-detail-panel" onMouseEnter={onEnter} onMouseLeave={onLeave}>
-      <p className="eyebrow">Insight Detail</p>
+    <aside className="insight-detail-panel" onMouseEnter={onEnter} onMouseLeave={onLeave} aria-label="数据详情">
+      <div className="panel-title-row">
+        <span>{insight.focus}</span>
+        <button type="button" className="icon-btn" onClick={onClose} aria-label="关闭详情"><X size={16} /></button>
+      </div>
       <h2>{insight.title}</h2>
-      <dl>
-        <dt>Focus</dt>
-        <dd>{insight.focus}</dd>
-        <dt>Summary</dt>
-        <dd>{insight.summary}</dd>
-        <dt>Related Count</dt>
-        <dd>{formatNumber(insight.relatedCount)}</dd>
-      </dl>
+      {insight.summary && <p>{insight.summary}</p>}
+      <div className="insight-count">相关数量 <strong>{formatNumber(insight.relatedCount)}</strong></div>
       <ul>
         {insight.details.map((detail) => (
           <li key={detail}>{detail}</li>
@@ -809,11 +790,25 @@ function MiniSparkline({ points, color, width, height }: { points: number[]; col
     .join(" ");
 
   return (
-    <svg className="mini-sparkline" width={width} height={height} viewBox={`0 0 ${width} ${height}`} role="img" aria-label="Sparkline">
+    <svg className="mini-sparkline" width={width} height={height} viewBox={`0 0 ${width} ${height}`} role="img" aria-label="趋势">
       <path d={path} fill="none" stroke={color} strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" />
     </svg>
   );
 }
+
+const channelLabel = { chat: "对话", file: "文件", audit: "审计" };
+const severityLabel = { high: "高风险", medium: "中风险", low: "低风险" };
+const statusLabel: Record<string, string> = {
+  confirmed_sent: "已确认发送", needs_confirmation: "待确认", blocked: "已拦截", rejected: "已拒绝",
+  logged: "已记录", failed: "审核失败", processing: "审核中", completed: "已完成", reviewed: "已审核",
+};
+const incidentTitles: Record<string, string> = {
+  "Prompt blocked by policy": "请求已被策略拦截",
+  "Business-sensitive prompt entered review": "商务敏感请求进入复核",
+  "PII or secrets detected before send": "检测到个人信息或凭据",
+  "Prompt entered guardrail review": "请求进入安全复核",
+  "Sensitive content was sent after confirmation": "敏感请求已确认发送",
+};
 
 function normalizeDashboardData(data: DashboardData): DashboardData {
   const trend = data.trend.length > 0 ? data.trend : buildEmptyTrend();
@@ -821,20 +816,26 @@ function normalizeDashboardData(data: DashboardData): DashboardData {
   return {
     ...data,
     trend,
+    use_cases: data.use_cases.map((item) => ({ ...item, title: useCaseTitles[item.key] ?? item.title })),
+    incidents: data.incidents.map((item) => ({
+      ...item,
+      title: incidentTitles[item.title] ?? item.title.replace(/^File review: /, "文件审核 · "),
+    })),
     request_windows: requestWindows.map((windowItem) => ({
       ...windowItem,
-      sparkline: windowItem.sparkline.length > 1 ? windowItem.sparkline : [0, 0],
+      sparkline: windowItem.sparkline.length ? windowItem.sparkline : [0, 0],
     })),
     intervention_trend: data.intervention_trend.map((series) => ({
       ...series,
-      points: series.points.length > 1 ? series.points : [0, 0],
+      label: categories[series.key]?.[0] ?? series.label,
+      points: series.points.length ? series.points : [0, 0],
     })),
   };
 }
 
 function buildEmptyTrend() {
   return Array.from({ length: 14 }, (_, index) => ({
-    label: `D-${13 - index}`,
+    label: index === 13 ? "今天" : `${13 - index} 天前`,
     total: 0,
     blocked: 0,
     needs_review: 0,
@@ -842,18 +843,8 @@ function buildEmptyTrend() {
 }
 
 function buildEmptyRequestWindows(): DashboardData["request_windows"] {
-  const windows: Array<{ key: RequestWindowKey; label: string }> = [
-    { key: "1h", label: "1H" },
-    { key: "6h", label: "6H" },
-    { key: "24h", label: "24H" },
-    { key: "7d", label: "7D" },
-    { key: "1m", label: "1M" },
-    { key: "3m", label: "3M" },
-    { key: "6m", label: "6M" },
-    { key: "1y", label: "1Y" },
-  ];
-  return windows.map((item) => ({
-    ...item,
+  return (Object.keys(windowLabels) as RequestWindowKey[]).map((key) => ({
+    key, label: windowLabels[key],
     total: 0,
     blocked: 0,
     needs_review: 0,
@@ -863,21 +854,22 @@ function buildEmptyRequestWindows(): DashboardData["request_windows"] {
   }));
 }
 
-function mapDashboardScanners(scanners: ScannerStatus[]): ScannerStatus[] {
+function mapDashboardScanners({ scanners, pii_config }: ConsoleScannersResponse, demo: boolean): ScannerStatus[] {
   const sourceScanner = scanners.find((scanner) => scanner.id === "bancode");
   const promptScanner = scanners.find((scanner) => scanner.id === "prompt_injection");
   const ethicsScanner = scanners.find((scanner) => scanner.id === "ban_topics");
-  const privacyScanner = scanners.find((scanner) => scanner.id === "privacy_filter");
+  const privacyScanner = scanners.find((scanner) => scanner.id === "pii" || scanner.id === "privacy_filter");
   const businessScanner = scanners.find((scanner) => scanner.id === "business_sensitive");
   const customScanner = scanners.find((scanner) => scanner.id === "custom_regex");
+  const piiName = demo ? (pii_config ? `PII · ${piiPlatforms[pii_config.engine]}` : "个人信息") : privacyScanner?.name;
   return [
-    remapScanner(sourceScanner, "source_code", "Source Code Scanner"),
-    remapScanner(promptScanner, "prompt_injection", "Prompt Injection Scanner"),
-    remapScanner(ethicsScanner, "ai_ethical", "AI Ethical Scanner"),
-    remapScanner(privacyScanner, "privacy_information", "Privacy Information Scanner"),
-    remapScanner(businessScanner, "business_sensitive", "Business Sensitive Scanner"),
-    remapScanner(customScanner, "custom_rule", "Custom Rule Match"),
-  ];
+    remapScanner(sourceScanner, "source_code", "源代码"),
+    remapScanner(promptScanner, "prompt_injection", "提示注入"),
+    remapScanner(ethicsScanner, "ai_ethical", "限制主题"),
+    remapScanner(privacyScanner, "privacy_information", piiName || "个人信息"),
+    remapScanner(businessScanner, "business_sensitive", "商务敏感内容"),
+    remapScanner(customScanner, "custom_rule", "自定义正则"),
+  ].map((scanner) => demo ? { ...scanner, detail: "" } : scanner);
 }
 
 function remapScanner(scanner: ScannerStatus | undefined, id: string, name: string): ScannerStatus {
@@ -887,27 +879,31 @@ function remapScanner(scanner: ScannerStatus | undefined, id: string, name: stri
     enabled: scanner?.enabled ?? false,
     available: scanner?.available ?? false,
     active: scanner?.active ?? false,
-    detail: scanner?.detail ?? "Scanner state is not available from the backend.",
+    detail: scanner?.detail === "Local PII detection. Files containing PII must be edited and uploaded again."
+      ? "在本地检测个人身份信息，含个人身份信息的文件需修改后重新上传。"
+      : scanner?.detail ?? "暂未获取到检测规则状态。",
   };
 }
 
 function buildRiskCategoryData(data: DashboardData): RiskCategoryDatum[] {
   const total = data.intervention_types.reduce((sum, item) => sum + item.count, 0);
   if (total <= 0) {
-    return [{ key: "other", label: "Other", value: 100, count: 0, description: "No risk categories have been recorded yet." }];
+    return [];
   }
   return data.intervention_types.map((item) => ({
     key: item.key,
-    label: item.label,
-    value: Math.max(1, Math.round((item.count / total) * 100)),
+    label: categories[item.key]?.[0] ?? item.label,
+    value: (item.count / total) * 100,
     count: item.count,
-    description: item.description,
+    description: categories[item.key]?.[1] ?? item.description,
   }));
 }
 
 function zeroLike(points: number[]) {
   return Array.from({ length: Math.max(points.length, 2) }, () => 0);
 }
+
+const scannerLabels = { Disabled: "已停用", Active: "运行中", Unavailable: "不可用" };
 
 function getScannerStatus(scanner: ScannerStatus) {
   if (!scanner.enabled) {
@@ -921,12 +917,12 @@ function getScannerStatus(scanner: ScannerStatus) {
 
 function getRiskPosture(windowItem: DashboardData["request_windows"][number]) {
   if (windowItem.blocked > 0 || windowItem.risk_count >= 3) {
-    return { label: "Elevated Risk", color: "#ef4444", className: "elevated" };
+    return { label: "风险较高", className: "elevated" };
   }
   if (windowItem.needs_review > 0 || windowItem.risk_count > 0) {
-    return { label: "Review Watch", color: "#f59e0b", className: "watch" };
+    return { label: "需关注", className: "watch" };
   }
-  return { label: "Nominal", color: "#10b981", className: "nominal" };
+  return { label: "正常", className: "nominal" };
 }
 
 function deltaPercent(points: number[]) {
@@ -936,17 +932,30 @@ function deltaPercent(points: number[]) {
   return Math.round(((current - previous) / Math.max(previous, 1)) * 100);
 }
 
+function deltaLabel(points: number[]) {
+  const delta = deltaPercent(points);
+  return `${delta > 0 ? "+" : ""}${delta}%`;
+}
+
+function formatShare(percent: number) {
+  return percent > 0 && percent < 0.1 ? "<0.1%" : `${Number(percent.toFixed(1))}%`;
+}
+
+function ratio(count: number, total: number) {
+  return total ? formatShare(count / total * 100) : "—";
+}
+
 function seriesColor(key: string) {
   if (key === "prompt_injection" || key === "blocked") {
-    return "#ef4444";
+    return "#c94b4b";
   }
   if (key === "pii_or_secret" || key === "pii") {
-    return "#a855f7";
+    return "var(--blue)";
   }
   if (key === "business_sensitive" || key === "business") {
-    return "#f59e0b";
+    return "#d58b30";
   }
-  return riskColors[key] ?? "#14b8a6";
+  return riskColors[key] ?? "var(--green)";
 }
 
 function formatNumber(value: number) {
@@ -956,141 +965,133 @@ function formatNumber(value: number) {
 function scannerInsight(scanner: ScannerStatus): Insight {
   return {
     title: scanner.name,
-    focus: getScannerStatus(scanner),
+    focus: scannerLabels[getScannerStatus(scanner)],
     summary: scanner.detail,
     relatedCount: scanner.active ? 1 : 0,
-    details: [`Enabled: ${scanner.enabled ? "yes" : "no"}`, `Available: ${scanner.available ? "yes" : "no"}`, `Active: ${scanner.active ? "yes" : "no"}`],
+    details: [scanner.enabled ? "已启用" : "未启用", scanner.available ? "服务可用" : "服务不可用", scanner.active ? "正在执行扫描" : "未运行"],
   };
 }
 
-function windowInsight(windowItem: DashboardData["request_windows"][number]): Insight {
-  const posture = getRiskPosture(windowItem);
+function windowInsight(item: DashboardData["request_windows"][number]): Insight {
   return {
-    title: `${windowItem.label} Request Posture`,
-    focus: posture.label,
-    summary: `${formatNumber(windowItem.total)} requests at ${windowItem.requests_per_minute} req/min.`,
-    relatedCount: windowItem.risk_count,
-    details: [`Blocked requests: ${windowItem.blocked}`, `Needs review: ${windowItem.needs_review}`, `Risk threshold result: ${posture.label}`],
+    title: `近 ${windowLabels[item.key]}请求监测`,
+    focus: getRiskPosture(item).label,
+    summary: `共 ${formatNumber(item.total)} 次请求，平均每分钟 ${item.requests_per_minute} 次。`,
+    relatedCount: item.risk_count,
+    details: [`已拦截 ${item.blocked} 次`, `需复核 ${item.needs_review} 次（含已确认发送）`],
   };
 }
 
 function riskCategoryInsight(item: RiskCategoryDatum): Insight {
   return {
     title: item.label,
-    focus: "Risk Category",
-    summary: `${item.value}% of current risk mix is attributed to ${item.label.toLowerCase()}.`,
+    focus: "风险分布",
+    summary: item.description,
     relatedCount: item.count,
-    details: [item.description, "Use this to prioritize scanner tuning and manager coaching.", `Color: ${riskColors[item.key] ?? riskColors.other}`],
+    details: [`占全部风险命中次数的 ${formatShare(item.value)}`, "一次请求可能命中多个风险类别。"],
   };
 }
 
-function interventionTrendInsight(series: DashboardData["intervention_trend"][number]): Insight {
+function seriesInsight(label: string, points: number[], period: string): Insight {
   return {
-    title: series.label,
-    focus: "24h Risk Trend",
-    summary: `${series.label} movement across the most recent operating window.`,
-    relatedCount: series.points.reduce((sum, value) => sum + value, 0),
-    details: [`Peak interval: ${Math.max(...series.points)}`, `Lowest interval: ${Math.min(...series.points)}`, `Delta: ${deltaPercent(series.points)}%`],
+    title: label,
+    focus: period,
+    summary: `后半段与前半段相比变化 ${deltaLabel(points)}。`,
+    relatedCount: points.reduce((sum, value) => sum + value, 0),
+    details: [`最高值 ${formatNumber(Math.max(...points))}`, `最低值 ${formatNumber(Math.min(...points))}`],
   };
 }
 
-function lineSeriesInsight(item: { label: string; values: number[] }): Insight {
-  return {
-    title: item.label,
-    focus: "14-day Series",
-    summary: `${item.label} across the last 14 daily operating periods.`,
-    relatedCount: item.values.reduce((sum, value) => sum + value, 0),
-    details: [`Peak day value: ${Math.max(...item.values)}`, `Lowest day value: ${Math.min(...item.values)}`, `Recent delta: ${deltaPercent(item.values)}%`],
-  };
-}
-
-function linePointInsight(point: DashboardData["trend"][number], item: { label: string; values: number[]; key: string }): Insight {
+function linePointInsight(point: DashboardData["trend"][number], item: { label: string; key: string }): Insight {
   const value = item.key === "total" ? point.total : item.key === "blocked" ? point.blocked : point.needs_review;
   return {
-    title: `${point.label} ${item.label}`,
-    focus: "Daily Point",
-    summary: `${item.label} registered ${formatNumber(value)} events on ${point.label}.`,
+    title: `${point.label} · ${item.label}`,
+    focus: "每日统计",
+    summary: `当天共收到 ${formatNumber(point.total)} 次请求。`,
     relatedCount: value,
-    details: [`Requests: ${point.total}`, `Blocked: ${point.blocked}`, `Needs review: ${point.needs_review}`],
+    details: [`已拦截 ${point.blocked} 次`, `需复核 ${point.needs_review} 次`],
   };
 }
 
-function dailyRiskInsight(card: { label: string; value: number; points: number[] }): Insight {
+function dailyRiskInsight(card: { label: string; value: number; points: number[]; period: string }): Insight {
+  const midpoint = Math.floor(card.points.length / 2);
+
   return {
     title: card.label,
-    focus: "Daily Risk Card",
-    summary: `${card.label} current total is ${formatNumber(card.value)} with recent movement of ${deltaPercent(card.points)}%.`,
+    focus: "风险变化",
+    summary: `累计 ${formatNumber(card.value)} 次。${card.period}的后半段与前半段相比变化 ${deltaLabel(card.points)}。`,
     relatedCount: card.value,
-    details: [`First half total: ${card.points.slice(0, Math.floor(card.points.length / 2)).reduce((sum, value) => sum + value, 0)}`, `Second half total: ${card.points.slice(Math.floor(card.points.length / 2)).reduce((sum, value) => sum + value, 0)}`, "Use for executive trend scanning."],
+    details: [`前半段 ${card.points.slice(0, midpoint).reduce((sum, value) => sum + value, 0)} 次`, `后半段 ${card.points.slice(midpoint).reduce((sum, value) => sum + value, 0)} 次`],
   };
 }
 
 function useCaseInsight(item: DashboardData["use_cases"][number]): Insight {
   return {
     title: item.title,
-    focus: "Guardrail Use Case",
+    focus: "业务场景",
     summary: item.description,
     relatedCount: item.total,
-    details: [`Blocked: ${item.blocked}`, `Needs review: ${item.review_needed}`, `Review rate: ${Math.round((item.review_needed / item.total) * 1000) / 10}%`],
+    details: [`已拦截 ${item.blocked} 次`, `需复核 ${item.review_needed} 次`, `复核比例 ${ratio(item.review_needed, item.total)}`],
   };
 }
 
 function userInsight(user: DashboardData["top_risk_users"][number]): Insight {
   return {
     title: user.username,
-    focus: "High-Risk User",
-    summary: `${user.username} has ${user.total_events} risk-related events in the current window.`,
+    focus: "用户风险排行",
+    summary: `共关联 ${user.total_events} 个风险事件。`,
     relatedCount: user.total_events,
-    details: [`Blocked ${user.blocked_events} / Review ${user.review_events} / Files ${user.file_uploads}`, `Latest activity: ${formatDateTime(user.latest_activity)}`, "Candidate for targeted coaching or workflow review."],
+    details: [`拦截 ${user.blocked_events} · 复核 ${user.review_events} · 文件 ${user.file_uploads}`, `最近活动 ${formatDateTime(user.latest_activity)}`],
   };
 }
 
 function weeklyInsight(day: DashboardData["trend"][number]): Insight {
   return {
     title: day.label,
-    focus: "Weekly Trend Day",
-    summary: `${formatNumber(day.total)} total scans with ${day.blocked} blocks and ${day.needs_review} reviews.`,
+    focus: "每日安全扫描",
+    summary: `共扫描 ${formatNumber(day.total)} 次，拦截 ${day.blocked} 次，复核 ${day.needs_review} 次。`,
     relatedCount: day.total,
-    details: [`Blocked ratio: ${Math.round((day.blocked / day.total) * 1000) / 10}%`, `Review ratio: ${Math.round((day.needs_review / day.total) * 1000) / 10}%`, "Daily bar selection can map to audit logs."],
+    details: [`拦截比例 ${ratio(day.blocked, day.total)}`, `复核比例 ${ratio(day.needs_review, day.total)}`],
   };
 }
 
 function governanceInsight(item: { label: string; summary: string; count: number; value: string | number }): Insight {
   return {
     title: item.label,
-    focus: "Governance Posture",
+    focus: "网关运行概况",
     summary: item.summary,
     relatedCount: item.count,
-    details: [`Current value: ${item.value}`, "Track this item in executive control reviews.", "Connect API data to make the posture live."],
+    details: [`当前值 ${item.value}`],
   };
 }
 
 function buildManagementActions(data: DashboardData): Insight[] {
   const actions: Insight[] = [];
+  const focus = "处理建议";
   if (data.blocked_requests >= 3) {
-    actions.push({ title: "Tighten coaching for repeat violations", focus: "Management Action", summary: "Blocked activity is above the executive review threshold.", relatedCount: data.blocked_requests, details: ["Identify repeated actors.", "Publish short policy reminders.", "Review blocked prompt samples with team owners."] });
+    actions.push({ title: "排查反复拦截的请求", focus, summary: "已拦截至少 3 次请求，请检查是否有重复触发。", relatedCount: data.blocked_requests, details: ["核对触发账号及主要风险类别。", "与业务负责人复核典型样本并说明策略。"] });
   }
   if (data.business_sensitive_requests > 0) {
-    actions.push({ title: "Add an approval lane for commercial content", focus: "Management Action", summary: "Business-sensitive content is appearing in day-to-day workflows.", relatedCount: data.business_sensitive_requests, details: ["Route pricing and contract prompts to deal desk.", "Require manager confirmation for external sends.", "Audit sampled approvals weekly."] });
+    actions.push({ title: "复核商务敏感内容", focus, summary: "请求中涉及商务敏感信息，建议核对外发审批。", relatedCount: data.business_sensitive_requests, details: ["检查报价、合同等内容的外发权限。", "与审批负责人定期抽查确认记录。"] });
   }
   if (data.confirmed_sensitive_sends > 0) {
-    actions.push({ title: "Review confirmed sends in audit", focus: "Management Action", summary: "Sensitive sends were released after user confirmation.", relatedCount: data.confirmed_sensitive_sends, details: ["Verify approvals match policy.", "Check masking quality.", "Escalate repeat confirmations."] });
+    actions.push({ title: "抽查确认发送记录", focus, summary: "已有用户确认发送敏感请求。", relatedCount: data.confirmed_sensitive_sends, details: ["核对确认流程是否符合要求。", "检查脱敏效果及重复确认情况。"] });
   }
   if (data.governance.configured_providers === 0) {
-    actions.push({ title: "Finish provider setup", focus: "Management Action", summary: "No configured providers are available for controlled access.", relatedCount: 0, details: ["Configure at least one provider.", "Validate model access.", "Confirm audit logging before launch."] });
+    actions.push({ title: "配置模型提供商", focus, summary: "尚无已配置的模型提供商。", relatedCount: 0, details: ["配置至少一个提供商。", "上线前验证模型访问和审计记录。"] });
   }
   if (data.governance.high_risk_files > 0) {
-    actions.push({ title: "Investigate high-risk file uploads", focus: "Management Action", summary: "Uploaded documents have been classified as elevated risk.", relatedCount: data.governance.high_risk_files, details: ["Review documents by owner.", "Confirm document retention requirements.", "Tune file review scanner categories."] });
+    actions.push({ title: "调查高风险文件", focus, summary: "部分上传文件被标记为高风险。", relatedCount: data.governance.high_risk_files, details: ["与文件所有者核对内容和留存要求。", "检查文件审核规则。"] });
   }
-  return actions.length > 0 ? actions : [{ title: "Controls look healthy", focus: "Management Action", summary: "No immediate management action thresholds are triggered.", relatedCount: 0, details: ["Continue monitoring.", "Review weekly governance posture.", "Keep scanner coverage current."] }];
+  return actions.length ? actions : [{ title: "暂无待处理事项", focus, summary: "当前未触发处理建议。", relatedCount: 0, details: ["定期查看网关运行状态和检测规则覆盖情况。"] }];
 }
 
 function incidentInsight(incident: DashboardData["incidents"][number]): Insight {
   return {
     title: incident.title,
-    focus: `${incident.severity.toUpperCase()} / ${incident.channel}`,
+    focus: `${severityLabel[incident.severity]} · ${channelLabel[incident.channel]}`,
     summary: incident.summary,
     relatedCount: 1,
-    details: [`Actor: ${incident.actor}`, `Status: ${incident.status}`, `Created: ${formatDateTime(incident.created_at)}`],
+    details: [`操作人 ${incident.actor}`, `状态 ${statusLabel[incident.status] || incident.status}`, `发生时间 ${formatDateTime(incident.created_at)}`],
   };
 }

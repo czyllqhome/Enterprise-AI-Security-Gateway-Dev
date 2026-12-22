@@ -3,10 +3,11 @@ import json
 
 from sqlalchemy import select
 
+from ..core.auth import is_admin
 from ..models.attachment import AttachmentIdentity
 from ..models.uploaded_file import UploadedFile
 from ..models.user import User
-from .attachment_integrity import review_policy_hash, sha256
+from .attachment_integrity import current_file_review_policy, sha256
 from .llm.attachments import OriginalAttachment
 from .system_setting_service import SystemSettingService
 
@@ -58,15 +59,21 @@ class AttachmentAccessService:
         record = self.db.get(UploadedFile, file_id)
         if user is None or identity is None or record is None:
             raise AttachmentAccessError("Attachment needs a new review or is not accessible.")
-        if identity.owner_user_id != user.id and user.role != "admin":
+        if identity.owner_user_id != user.id and not is_admin(user):
             raise AttachmentAccessError("Attachment is not accessible.")
         settings_service = SystemSettingService(self.db)
-        policy = review_policy_hash(
-            settings_service.get_enabled_scanners(), settings_service.get_business_sensitive_config(),
-        )
+        policy = current_file_review_policy(settings_service, identity.verified_mime)
         if (record.status != "completed" or identity.decision not in allowed_decisions
                 or identity.reviewed_sha256 != identity.sha256 or identity.review_policy != policy):
             raise AttachmentAccessError("Attachment has not passed the current original-file review policy.")
+        review = record.review_result_json or {}
+        if isinstance(review, str):
+            try:
+                review = json.loads(review)
+            except (TypeError, ValueError):
+                raise AttachmentAccessError("Attachment PII review is invalid.")
+        if not isinstance(review, dict) or (review.get("pii_result") or {}).get("status") != "passed":
+            raise AttachmentAccessError("Attachment has not passed PII review; edit and upload it again.")
         if expected_hash is not None and identity.sha256 != expected_hash:
             raise AttachmentAccessError("Attachment version changed; preview again.")
         try:

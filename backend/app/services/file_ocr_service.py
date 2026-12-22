@@ -22,16 +22,17 @@ class FileOCRService:
         ))
 
     def image_to_text(self, image_path: str | Path) -> str:
-        engine = self._get_engine()
-        if engine is None:
-            return ""
-
         try:
-            result = engine.ocr(str(image_path), cls=True)
+            return self.read_image(image_path)
         except Exception as exc:
             logger.warning("PaddleOCR failed for image %s: %s", image_path, exc)
             return ""
 
+    def read_image(self, image_path: str | Path, *, verify_empty: bool = False) -> str:
+        engine = self._get_engine()
+        if engine is None:
+            raise RuntimeError("PaddleOCR is unavailable.")
+        result = engine.ocr(str(image_path), cls=True)
         lines: list[str] = []
         for block in result or []:
             for item in block or []:
@@ -43,6 +44,14 @@ class FileOCRService:
                 text = str(text_payload[0] or "").strip()
                 if text:
                     lines.append(text)
+        if verify_empty and not lines:
+            # Recognition may discard illegible boxes. Distinguish that case from a photo
+            # with no detected text before allowing an external visual review.
+            detected = engine.ocr(str(image_path), rec=False, cls=False)
+            if not isinstance(detected, list) or len(detected) != 1:
+                raise ValueError("Local text detection was incomplete.")
+            if detected[0] is not None and len(detected[0]):
+                raise ValueError("Local OCR detected text it could not transcribe.")
         return "\n".join(lines)
 
     def _get_engine(self):

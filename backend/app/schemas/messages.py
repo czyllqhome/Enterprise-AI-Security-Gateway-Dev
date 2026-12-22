@@ -56,6 +56,9 @@ class ChatPreviewResponse(BaseModel):
     llm_guard_hit_count: int
     secrets_hit_count: int
     privacy_filter_hit_count: int
+    pii_hit_count: int = 0
+    presidio_hit_count: int = 0
+    pii_engine: str | None = None
     custom_regex_hit_count: int
     scanners: list[str]
     enabled_scanners: list[str]

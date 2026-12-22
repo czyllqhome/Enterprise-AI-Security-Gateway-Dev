@@ -1,16 +1,23 @@
 import json
+from uuid import uuid4
 
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from ..core.config import get_settings
 from ..models.system_setting import SystemSetting
+from ..schemas.image_recognition import (
+    IMAGE_PROVIDERS, ImageProviderOption, ImageRecognitionConfig, ImageRecognitionConfigResponse,
+    ImageRecognitionPlatformConfig,
+)
+from ..schemas.pii import PiiConfig
+from .provider_credential_service import ProviderCredentialService
 
 INPUT_SCANNER_IDS = (
     "bancode",
     "prompt_injection",
     "ban_topics",
-    "privacy_filter",
+    "pii",
     "business_sensitive",
     "custom_regex",
 )
@@ -22,6 +29,59 @@ FILE_REVIEW_STORAGE_PROFILES = ("windows", "linux")
 
 
 class SystemSettingService:
+    PII_CONFIG_KEY = "guardrail.pii_config"
+    IMAGE_RECOGNITION_CONFIG_KEY = "guardrail.image_recognition"
+
+    def get_saved_image_recognition_config(self) -> ImageRecognitionConfig | None:
+        record = self._get(self.IMAGE_RECOGNITION_CONFIG_KEY)
+        return ImageRecognitionConfig.model_validate_json(record.value) if record is not None else None
+
+    def get_image_recognition_config(self) -> ImageRecognitionConfig:
+        return self.get_saved_image_recognition_config() or ImageRecognitionConfig()
+
+    def set_image_recognition_config(self, config: ImageRecognitionConfig) -> None:
+        self._set(self.IMAGE_RECOGNITION_CONFIG_KEY, config.model_dump_json())
+        self.db.commit()
+
+    def reset_image_recognition_config(self) -> None:
+        self.db.execute(delete(SystemSetting).where(SystemSetting.key == self.IMAGE_RECOGNITION_CONFIG_KEY))
+        self.db.commit()
+
+    def get_image_recognition_settings(self, *, include_models: bool = True) -> ImageRecognitionConfigResponse:
+        saved = self.get_saved_image_recognition_config()
+        config = saved or ImageRecognitionConfig()
+        if not include_models:
+            return ImageRecognitionConfigResponse(
+                configured=saved is not None,
+                config=ImageRecognitionPlatformConfig(
+                    mode=config.mode, provider=config.provider, thresholds=config.thresholds,
+                ),
+                providers=[ImageProviderOption(provider=provider, models=[]) for provider in IMAGE_PROVIDERS],
+            )
+        catalog = {p.provider: p for p in ProviderCredentialService(self.db).list_providers()}
+        providers = []
+        for provider in IMAGE_PROVIDERS:
+            models = list(catalog[provider].models)
+            if provider == "ollama":
+                models = [ImageRecognitionConfig().model, "qwen3-vl:8b-instruct", *models]
+            elif provider == "qwen":
+                preferred = self.get_default_business_sensitive_model("qwen")
+                if preferred in models:
+                    models.insert(0, preferred)
+            if provider == config.provider:
+                models.append(config.model)
+            providers.append(ImageProviderOption(provider=provider, models=list(dict.fromkeys(models))))
+        return ImageRecognitionConfigResponse(configured=saved is not None, config=config, providers=providers)
+
+    def get_pii_config(self) -> PiiConfig:
+        record = self._get(self.PII_CONFIG_KEY)
+        return PiiConfig.model_validate_json(record.value) if record is not None else PiiConfig()
+
+    def set_pii_config(self, config: PiiConfig) -> None:
+        stored = PiiConfig(**{**config.model_dump(), "revision": str(uuid4())})
+        self._set(self.PII_CONFIG_KEY, stored.model_dump_json())
+        self.db.commit()
+
     FILE_REVIEW_STORAGE_PATH_KEY = "file_review.default_storage_path"
     FILE_REVIEW_ACTIVE_STORAGE_PROFILE_KEY = "file_review.active_storage_profile"
     FILE_REVIEW_WINDOWS_STORAGE_PATH_KEY = "file_review.windows_storage_path"
@@ -213,6 +273,8 @@ class SystemSettingService:
         allowed = set(INPUT_SCANNER_IDS)
         for scanner_id in scanner_ids:
             value = str(scanner_id).strip()
+            if value == "privacy_filter":
+                value = "pii"
             if value not in allowed:
                 raise ValueError(f"Unknown scanner id: {value}")
             if value in seen:

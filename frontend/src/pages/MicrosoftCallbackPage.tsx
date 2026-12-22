@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { apiFetch, setStoredToken } from "../api/client";
 import { useAuth } from "../state/AuthContext";
+import { homePath } from "../utils/roles";
+import { AuthLayout } from "../components/Brand";
 
 const errors: Record<string, string> = {
   unavailable: "Microsoft 登录暂不可用，请使用账号密码登录。",
@@ -31,15 +33,15 @@ export function MicrosoftCallbackPage() {
     apiFetch<{ access_token: string }>("/api/auth/microsoft/exchange", {
       method: "POST", credentials: "include", body: JSON.stringify({ code }),
     }).then((token) => completeLogin(token.access_token)).then((user) => {
-      navigate(user.role === "admin" ? "/admin" : "/app/chat", { replace: true });
+      navigate(homePath(user), { replace: true });
     }).catch((exc) => {
       setStoredToken(null);
       setError(exc instanceof Error ? exc.message : errors.authentication_failed);
     });
   }, [bootstrapped, completeLogin, logout, navigate]);
-  return <main className="login-screen"><section className="login-panel">
-    <h1>Microsoft 登录</h1>
-    {error ? <><p role="alert" className="error-text">{error}</p><Link to="/login">返回登录</Link></> :
-      <p role="status">正在验证登录信息...</p>}
-  </section></main>;
+  return <AuthLayout>
+    <h2>Microsoft 登录</h2>
+    {error ? <><p role="alert" className="error-text">{error}</p><Link className="secondary-btn" to="/login">返回登录</Link></> :
+      <p role="status">正在验证登录信息…</p>}
+  </AuthLayout>;
 }

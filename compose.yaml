@@ -1,0 +1,27 @@
+name: ai-security-gateway
+services:
+  postgres:
+    image: postgres:18
+    restart: unless-stopped
+    environment:
+      POSTGRES_PASSWORD_FILE: /run/secrets/admin_password
+    secrets:
+      - admin_password
+      - source: bootstrap
+        target: /docker-entrypoint-initdb.d/01-gateway.sql
+    ports:
+      - "127.0.0.1:55433:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "ai_guard_user", "-d", "ai_guard"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+volumes:
+  pgdata:
+secrets:
+  admin_password:
+    file: .gateway-db/admin_password
+  bootstrap:
+    file: .gateway-db/bootstrap.sql

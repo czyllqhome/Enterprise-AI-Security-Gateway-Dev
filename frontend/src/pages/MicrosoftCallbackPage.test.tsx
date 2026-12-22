@@ -28,14 +28,14 @@ function renderCallback() {
 }
 
 describe("Microsoft login callback", () => {
-  it.each(["user", "admin"])("exchanges once in StrictMode and routes %s", async (role) => {
+  it.each(["user", "admin", "admin_demo"])("exchanges once in StrictMode and routes %s", async (role) => {
     const fetchMock = vi.fn(async (url: string, options?: RequestInit) => {
       if (url.endsWith("/exchange")) return response({ access_token: "gateway-token" });
       return new Headers(options?.headers).has("Authorization") ? response({ ...user, role }) : response({}, 401);
     });
     vi.stubGlobal("fetch", fetchMock);
     renderCallback();
-    await screen.findByText(role === "admin" ? "Admin destination" : "Chat destination");
+    await screen.findByText(role === "user" ? "Chat destination" : "Admin destination");
     const exchanges = fetchMock.mock.calls.filter(([url]) => url.endsWith("/exchange"));
     expect(exchanges).toHaveLength(1);
     expect(exchanges[0][1]?.credentials).toBe("include");

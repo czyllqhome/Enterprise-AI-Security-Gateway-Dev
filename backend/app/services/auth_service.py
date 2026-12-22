@@ -45,11 +45,12 @@ def ensure_default_admin(db: Session) -> None:
     username = settings.default_admin_username.strip()
     existing_admin = service.get_by_username(username)
     if existing_admin is not None:
-        if existing_admin.deleted_at is not None or existing_admin.auth_source != "local":
+        # A role assigned in user management must survive a server restart.
+        if (existing_admin.deleted_at is not None or existing_admin.auth_source != "local"
+                or existing_admin.role != "admin"):
             return
         existing_admin.password_hash = hash_password(settings.default_admin_password)
         existing_admin.display_name = settings.default_admin_display_name.strip() or username
-        existing_admin.role = "admin"
         existing_admin.is_active = True
         db.commit()
         return

@@ -24,7 +24,7 @@ export class ApiError extends Error {
 
 export class ApiConnectionError extends Error {
   constructor() {
-    super("Unable to connect to the API server. Please check that the backend is running.");
+    super("无法连接到服务，请检查网络或联系管理员。");
   }
 }
 
@@ -57,7 +57,7 @@ export async function apiFetch<T>(path: string, options: RequestInit = {}): Prom
 
   if (!response.ok) {
     const detail = typeof payload === "object" && payload && "detail" in payload ? String(payload.detail) : String(payload);
-    throw new ApiError(response.status, detail || "Request failed.");
+    throw new ApiError(response.status, detail || "请求失败，请稍后重试。");
   }
 
   return payload as T;
@@ -89,7 +89,7 @@ export async function apiStream<T>(
     const contentType = response.headers.get("content-type") || "";
     const payload = contentType.includes("application/json") ? await response.json() : await response.text();
     const detail = typeof payload === "object" && payload && "detail" in payload ? String(payload.detail) : String(payload);
-    throw new ApiError(response.status, detail || "Request failed.");
+    throw new ApiError(response.status, detail || "请求失败，请稍后重试。");
   }
   if (!response.body) {
     throw new ApiConnectionError();

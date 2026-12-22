@@ -218,14 +218,14 @@ Only the active runtime profile path is created on the current host. The inactiv
 The upload flow is intentionally split from model dispatch:
 
 1. `POST /api/file-review/files/upload` stores the original bytes, verifies MIME, records SHA-256/owner identity, and enqueues durable review work in PostgreSQL.
-2. With OpenRouter `qwen/qwen3.8-flash`, image and PDF bytes are sent to OpenRouter for one multimodal Business Sensitive decision before local privacy checks. DOCX/XLSX/PPTX use fast native text extraction; legacy `.doc` is rejected.
-3. High-risk business content is blocked. Medium-risk content requires explicit send confirmation and skips the remaining file scanners. Clean business results continue through local OCR/text privacy and safety checks. Missing coverage, timeout, unavailable scanners, invalid model responses, or changed bytes fail closed.
+2. Local privacy and safety checks precede remote review. With OpenRouter business review, PDFs use the original file and DOCX/XLSX/PPTX use extracted text. Images use the separately configured image recognition pipeline when available. Legacy `.doc` is rejected.
+3. Privacy findings and high-risk business content block the original. A reviewable business finding requires explicit confirmation. Missing coverage, timeouts, unavailable required scanners, invalid model responses, or changed bytes prevent sending.
 4. The frontend polls `GET /api/file-review/files/{file_id}/status`. Extracted text is hidden by default and may appear only in the collapsible audit detail.
 5. `POST /api/chat/preview` scans the user prompt without appending file-derived text, validates the target model/MIME capability, and creates a signed proof plus a server-side send snapshot.
 6. `POST /api/chat/confirm` rechecks the snapshot, one-use proof, authorization, policy, and original SHA-256. The provider adapter receives the user prompt and original file as separate inputs.
 7. There is no fallback that substitutes OCR or extracted text when the selected provider/model cannot accept the original format.
 
-Set `ATTACHMENT_CAPABILITIES` only for endpoint/model/MIME combinations verified against the real downstream provider. `FILE_REVIEW_VISION_*`, `OFFICE_CONVERTER_*`, and the separate `FILE_REVIEW_PROVIDER`/`FILE_REVIEW_MODEL` settings are retained only for configuration compatibility and are not used by the optimized review path. See [`ORIGINAL_ATTACHMENTS.md`](ORIGINAL_ATTACHMENTS.md) for the complete operational contract.
+See [original attachment configuration](ORIGINAL_ATTACHMENTS.md) for the tested OpenRouter MIME list, transport and review requirements.
 
 ## Local Model Cache
 

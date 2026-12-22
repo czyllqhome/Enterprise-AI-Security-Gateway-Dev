@@ -63,7 +63,7 @@ def test_optimized_pipeline_does_not_call_visual_reviewer():
     guard = SimpleNamespace(scan_text=lambda text, **kw: GuardrailScanResult(
         original_text=text, sanitized_text=text, has_sensitive_data=False, entities=[]))
     visual = SimpleNamespace(review=Mock(side_effect=AssertionError("visual reviewer must not run")))
-    result = review_original_document(document, scanner, guard, ["custom_regex"], None, visual)
+    result = review_original_document(document, scanner, guard, ["pii", "custom_regex"], None, visual)
     assert result.review_decision == "allow"
     visual.review.assert_not_called()
 

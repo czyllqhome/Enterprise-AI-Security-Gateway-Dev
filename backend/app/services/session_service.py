@@ -25,16 +25,22 @@ class SessionService:
         username: str | None = None,
         provider: str | None = None,
         model: str | None = None,
+        *,
+        use_demo_default: bool = False,
     ) -> ChatSession:
         provider_name = (provider or "").strip().lower() or self.settings.default_provider
-        provider_details = self.provider_service.get_provider(provider_name)
+        if use_demo_default:
+            selected_model = self.provider_service.demo_default_model(provider_name)
+        else:
+            provider_details = self.provider_service.get_provider(provider_name)
+            selected_model = (model or "").strip() or provider_details.default_model
         normalized_username = (username or "").strip() or "Guest"
         normalized_title = (title or "").strip() or self._generate_default_title(normalized_username)
         session = ChatSession(
             title=normalized_title,
             created_by=normalized_username,
             provider=provider_name,
-            model=(model or "").strip() or provider_details.default_model,
+            model=selected_model,
         )
         self.db.add(session)
         self.db.commit()
@@ -83,14 +89,20 @@ class SessionService:
         self.db.delete(session)
         self.db.commit()
 
-    def update_session_settings(self, session_id: int, provider: str, model: str, username: str | None = None) -> ChatSession:
+    def update_session_settings(
+        self, session_id: int, provider: str, model: str, username: str | None = None,
+        *, use_demo_default: bool = False,
+    ) -> ChatSession:
         session = self.get_session(session_id, username=username)
         provider_name = provider.strip().lower()
-        provider_details = self.provider_service.get_provider(provider_name)
-        allowed_models = provider_details.models or [provider_details.default_model]
-        normalized_model = model.strip()
-        if normalized_model not in allowed_models:
-            normalized_model = provider_details.default_model
+        if use_demo_default:
+            normalized_model = self.provider_service.demo_default_model(provider_name)
+        else:
+            provider_details = self.provider_service.get_provider(provider_name)
+            allowed_models = provider_details.models or [provider_details.default_model]
+            normalized_model = model.strip()
+            if normalized_model not in allowed_models:
+                normalized_model = provider_details.default_model
 
         session.provider = provider_name
         session.model = normalized_model

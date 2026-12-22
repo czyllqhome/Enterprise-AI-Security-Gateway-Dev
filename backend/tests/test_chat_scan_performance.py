@@ -240,7 +240,7 @@ def test_heavy_scanners_run_in_parallel():
     service.settings = SimpleNamespace(scanner_total_deadline_ms=1000, scanner_strict_mode=True)
     service._executors = {
         name: ThreadPoolExecutor(max_workers=1)
-        for name in ("qwen3guard", "privacy_filter", "business_sensitive", "bancode")
+        for name in ("qwen3guard", "pii", "business_sensitive", "bancode")
     }
 
     def delayed(value):
@@ -248,7 +248,7 @@ def test_heavy_scanners_run_in_parallel():
         return value
 
     service._scan_qwen3guard_or_raise = lambda _text: delayed(Qwen3GuardModerationResult())
-    service._scan_privacy_filter_or_raise = lambda _text: delayed([])
+    service._scan_pii_or_raise = lambda _text, _config: delayed([])
     service._resolve_business_sensitive_runtime = lambda _db: object()
     service._scan_business_sensitive_or_raise = lambda _text, _runtime: delayed(BusinessSensitiveResult())
     service._scan_with_bancode = lambda _text: delayed(False)
@@ -266,7 +266,7 @@ def test_heavy_scanners_run_in_parallel():
     assert set(result.scanner_timings) == {
         "bancode",
         "qwen3guard",
-        "privacy_filter",
+        "pii",
         "business_sensitive",
     }
 
@@ -283,8 +283,8 @@ def test_scanner_strict_mode_is_persisted(db_session):
 def test_runtime_strict_mode_override_controls_fail_closed_behavior():
     service = GuardrailService.__new__(GuardrailService)
     service.settings = SimpleNamespace(scanner_total_deadline_ms=1000, scanner_strict_mode=True)
-    service._executors = {"privacy_filter": ThreadPoolExecutor(max_workers=1)}
-    service._scan_privacy_filter_or_raise = lambda _text: (_ for _ in ()).throw(RuntimeError("unavailable"))
+    service._executors = {"pii": ThreadPoolExecutor(max_workers=1)}
+    service._scan_pii_or_raise = lambda _text, _config: (_ for _ in ()).throw(RuntimeError("unavailable"))
 
     with pytest.raises(GuardrailUnavailableError):
         service.scan_text("ordinary message", enabled_scanners=["privacy_filter"], strict_mode=True)
@@ -292,8 +292,8 @@ def test_runtime_strict_mode_override_controls_fail_closed_behavior():
     result = service.scan_text("ordinary message", enabled_scanners=["privacy_filter"], strict_mode=False)
     service.close()
 
-    assert result.degraded_scanners == ["privacy_filter"]
-    assert result.scanner_timings["privacy_filter"]["status"] == "error"
+    assert result.degraded_scanners == ["pii"]
+    assert result.scanner_timings["pii"]["status"] == "error"
 
 
 def test_privacy_filter_recovers_after_checkpoint_is_installed():

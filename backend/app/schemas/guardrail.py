@@ -14,6 +14,7 @@ class GuardrailEntity(BaseModel):
     end: int
     source: str
     sources: list[str] = Field(default_factory=list)
+    score: float | None = None
 
 
 class GuardrailScanResult(BaseModel):
@@ -29,6 +30,10 @@ class GuardrailScanResult(BaseModel):
     llm_guard_hit_count: int = 0
     secrets_hit_count: int = 0
     privacy_filter_hit_count: int = 0
+    pii_hit_count: int = 0
+    presidio_hit_count: int = 0
+    pii_engine: str | None = None
+    pii_metadata: dict[str, Any] = Field(default_factory=dict)
     custom_regex_hit_count: int = 0
     scanners: list[str] = Field(default_factory=list)
     enabled_scanners: list[str] = Field(default_factory=list)

@@ -42,6 +42,15 @@ class ProviderCredentialService:
         credential = self._get_credential_record(provider)
         return self._build_response(definition, credential)
 
+    def demo_default_model(self, provider: str) -> str:
+        """Resolve the model server-side for a platform-only selection."""
+        definition = self._get_definition(provider)
+        if definition.provider == "openrouter":
+            return OPENROUTER_DEFAULT_MODEL
+        if definition.provider == "qwen":
+            return REQUIRED_QWEN_MODELS[0]
+        return self.get_provider(definition.provider).default_model
+
     def get_credential_record(self, provider: str) -> ProviderCredential | None:
         self._get_definition(provider)
         return self._get_credential_record(provider)

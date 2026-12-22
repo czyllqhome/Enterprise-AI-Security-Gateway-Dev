@@ -4,7 +4,7 @@ The gateway scans internal extraction/visual representations for security and pr
 
 ## Services
 
-File review now requires an independent worker. Upload creates a durable database job in the same transaction as the file identity. FastAPI BackgroundTasks no longer executes file reviews.
+Upload creates a durable database job in the same transaction as the file identity. The API runs the worker when `FILE_REVIEW_WORKER_MODE=embedded`. For a standalone worker use the external worker mode and the separate command below.
 
 On a database managed by the existing Alembic revision chain, apply migrations before starting the services:
 
@@ -30,7 +30,15 @@ Each worker processes one file at a time. PostgreSQL row locking permits multipl
 - `OFFICE_CONVERTER_PATH`: explicit LibreOffice/soffice executable used to render Office review copies. DOC requires it; DOCX/XLSX/PPTX stay unknown if required rendered coverage is unavailable.
 - `ATTACHMENT_CAPABILITIES`: JSON mapping provider -> exact model ID -> MIME list, enabled only after testing that endpoint with original files. Defaults to `{}`.
 
-The OpenAI Responses adapter handles original-file inputs. Other adapters currently reject original attachments rather than drop or convert them. Setting a capability is an operator declaration, not automatic proof that a model understands every file feature. Real model sample validation is still required.
+The OpenAI-compatible Responses adapter sends original bytes as base64 data URLs. It uses `input_file` for PDFs and `input_image` for images. A local review approval and a matching provider/model MIME entry are both required. The gateway validates the original hash again before sending. Each follow-up in the same conversation can carry earlier approved attachments within the active context.
+
+The following `backend/.env` value was verified in the [third frontend run](../docs/scanner-round3-20261222.md). Merge with existing entries on other deployments and restart the API. The default remains empty.
+
+```dotenv
+ATTACHMENT_CAPABILITIES={"openrouter":{"qwen/qwen3.8-flash":["application/pdf","image/png","image/jpeg","image/webp"]}}
+```
+
+JPEG includes both `.jpg` and `.jpeg`. Office files can pass review but remain excluded from this model's original-file list. OpenRouter may parse the uploaded PDF before presenting it to the model. See [PDF inputs](https://openrouter.ai/docs/guides/overview/multimodal/pdfs) and [image inputs](https://openrouter.ai/docs/guides/overview/multimodal/image-understanding).
 
 ## UI and API
 
@@ -41,4 +49,4 @@ The OpenAI Responses adapter handles original-file inputs. Other adapters curren
 - Chat preview returns `snapshot_id`; confirm must submit it with the same prompt and attachment reference. Duplicate confirmation does not issue another model call.
 - New chat messages show the user's text and original-file card; extraction appears only in collapsible review details.
 
-Unverified legacy files, incomplete coverage, unavailable required scanners, any confirmed business-sensitive content, private information requiring redaction, and changed file hashes cannot be forwarded. The gateway does not modify an original to bypass this decision.
+Unverified legacy files, incomplete coverage, unavailable required scanners, blocked business-sensitive content, private information requiring redaction, and changed file hashes cannot be forwarded. The gateway does not modify an original to bypass this decision.

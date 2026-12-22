@@ -2,7 +2,7 @@ import { FormEvent, useEffect, useMemo, useState } from "react";
 import { FolderCog, Save } from "lucide-react";
 import { apiFetch } from "../../api/client";
 import type { FileStorageSettings } from "../../api/types";
-import { PageTitle } from "./DashboardPage";
+import { PageTitle } from "../../components/PageTitle";
 
 type StorageProfile = FileStorageSettings["active_storage_profile"];
 
@@ -16,7 +16,7 @@ export function ConfigurationPage() {
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
-    loadSettings();
+    loadSettings().catch((exc) => setStatus(exc instanceof Error ? exc.message : "文件配置加载失败。"));
   }, []);
 
   async function loadSettings() {
@@ -47,9 +47,9 @@ export function ConfigurationPage() {
         }),
       });
       hydrate(data);
-      setStatus("Configuration saved.");
+      setStatus("文件配置已保存。");
     } catch (exc) {
-      setStatus(exc instanceof Error ? exc.message : "Save failed.");
+      setStatus(exc instanceof Error ? exc.message : "文件配置保存失败。");
     } finally {
       setSaving(false);
     }
@@ -61,60 +61,59 @@ export function ConfigurationPage() {
 
   return (
     <>
-      <PageTitle title="Configuration" subtitle="Manage file upload storage paths for local and cloud runtimes." />
+      <PageTitle title="文件配置" subtitle="设置不同运行环境下的上传目录与文件存放方式" />
       <form className="panel form-stack configuration-form" onSubmit={submit}>
-        <div className="configuration-head">
-          <FolderCog size={20} />
-          <div>
-            <h2>Attachment Storage</h2>
-            <p>Active profile: {activeProfile}</p>
-          </div>
+        <div className="settings-heading">
+          <FolderCog size={18} />
+          <h2>附件存储</h2>
         </div>
 
-        <div className="configuration-grid">
+        <div className="settings-pair">
           <label>
-            Active Path Profile
+            运行环境
             <select value={activeProfile} onChange={(event) => setActiveProfile(event.target.value as StorageProfile)}>
               <option value="windows">Windows</option>
               <option value="linux">Linux</option>
             </select>
           </label>
           <label>
-            Max Upload
+            单个文件上传上限
             <input value={`${settings?.max_upload_mb ?? "-"} MB`} readOnly />
           </label>
         </div>
 
         <label>
-          Windows Storage Path
+          Windows 存储路径
           <input value={windowsPath} onChange={(event) => setWindowsPath(event.target.value)} />
         </label>
         <label>
-          Linux Storage Path
+          Linux 存储路径
           <input value={linuxPath} onChange={(event) => setLinuxPath(event.target.value)} />
         </label>
 
-        <label className="inline-toggle">
+        <label className="admin-toggle">
           <input
             type="checkbox"
             checked={perUserSubdirectories}
             onChange={(event) => setPerUserSubdirectories(event.target.checked)}
           />
-          Store uploads in username subdirectories
+          按用户名创建独立的存储目录
         </label>
 
         <div className="configuration-current">
-          <span>Effective storage path</span>
-          <code>{effectivePath || "-"}</code>
-          <small>{perUserSubdirectories ? "Files are written under <username>." : "Files are written directly under the storage path."}</small>
+          <span>保存后的存储位置</span>
+          <code>{effectivePath || "未设置"}</code>
+          <small>{perUserSubdirectories ? "每位用户的文件将存放在以用户名命名的子目录下。" : "所有文件将直接存放在该目录下。"}</small>
         </div>
 
-        <button className="primary-btn configuration-save" disabled={saving}>
-          <Save size={17} />
-          Save
-        </button>
+        <div className="settings-actions">
+          <button className="primary-btn" disabled={saving}>
+            <Save size={16} />
+            {saving ? "保存中…" : "保存配置"}
+          </button>
+          {status && <div className="status-line" role="status">{status}</div>}
+        </div>
       </form>
-      <div className="status-line">{status}</div>
     </>
   );
 }

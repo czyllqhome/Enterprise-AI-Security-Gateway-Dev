@@ -2,15 +2,37 @@ from sqlalchemy.orm import Session
 
 from fastapi import APIRouter, Depends, HTTPException, status
 
-from ..core.auth import get_current_user
+from ..core.auth import get_current_user, is_demo_admin
 from ..core.db import get_db
+from ..models.chat_session import ChatSession
 from ..models.user import User
 from ..schemas.sessions import SessionCreateRequest, SessionDetail, SessionSettingsUpdateRequest, SessionSummary
+from ..services.llm.provider_factory import get_attachment_capabilities
 from ..services.provider_credential_service import UnsupportedProviderError
 from ..services.session_service import SessionNotFoundError, SessionService
 
 
 router = APIRouter(prefix="/api/sessions", tags=["sessions"])
+
+
+def _use_demo_default(user: User, model: str | None) -> bool:
+    if not is_demo_admin(user):
+        return False
+    if model and model.strip():
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="演示管理员只能选择平台。")
+    return True
+
+
+def _set_visible_settings(summary: SessionSummary, user: User) -> None:
+    summary.attachment_mime_types = get_attachment_capabilities(summary.provider).get(summary.model, [])
+    if is_demo_admin(user):
+        summary.model = ""
+
+
+def _session_summary(session: ChatSession, user: User) -> SessionSummary:
+    summary = SessionSummary.model_validate(session)
+    _set_visible_settings(summary, user)
+    return summary
 
 
 @router.post("", response_model=SessionSummary, status_code=status.HTTP_201_CREATED)
@@ -20,12 +42,14 @@ def create_session(
     db: Session = Depends(get_db),
 ) -> SessionSummary:
     try:
-        return SessionService(db).create_session(
+        session = SessionService(db).create_session(
             title=payload.title,
             username=current_user.username,
             provider=payload.provider,
             model=payload.model,
+            use_demo_default=_use_demo_default(current_user, payload.model),
         )
+        return _session_summary(session, current_user)
     except UnsupportedProviderError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
@@ -35,7 +59,8 @@ def list_sessions(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> list[SessionSummary]:
-    return SessionService(db).list_sessions(username=current_user.username)
+    sessions = SessionService(db).list_sessions(username=current_user.username)
+    return [_session_summary(session, current_user) for session in sessions]
 
 
 @router.get("/{session_id}", response_model=SessionDetail)
@@ -45,7 +70,12 @@ def get_session(
     db: Session = Depends(get_db),
 ) -> SessionDetail:
     try:
-        return SessionService(db).get_session_detail(session_id, username=current_user.username)
+        detail = SessionService(db).get_session_detail(session_id, username=current_user.username)
+        _set_visible_settings(detail, current_user)
+        if is_demo_admin(current_user):
+            for message in detail.messages:
+                message.sensitive_entities_json = None
+        return detail
     except SessionNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
@@ -70,12 +100,14 @@ def update_session_settings(
     db: Session = Depends(get_db),
 ) -> SessionSummary:
     try:
-        return SessionService(db).update_session_settings(
+        session = SessionService(db).update_session_settings(
             session_id=session_id,
             provider=payload.provider,
             model=payload.model,
+            use_demo_default=_use_demo_default(current_user, payload.model),
             username=current_user.username,
         )
+        return _session_summary(session, current_user)
     except SessionNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except UnsupportedProviderError as exc:

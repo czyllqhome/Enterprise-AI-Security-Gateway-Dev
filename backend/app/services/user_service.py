@@ -1,4 +1,5 @@
 from datetime import UTC, datetime
+from typing import get_args
 
 from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
@@ -7,7 +8,7 @@ from ..core.security import hash_password
 from ..models.user import User
 from ..models.microsoft_auth import MicrosoftIdentity, MicrosoftAuthTransaction
 from .user_audit_service import record_user_event
-from ..schemas.users import UserCreateRequest, UserUpdateRequest
+from ..schemas.users import UserCreateRequest, UserRole, UserUpdateRequest
 
 
 class UserAlreadyExistsError(Exception):
@@ -23,7 +24,7 @@ class InvalidUserRoleError(Exception):
 
 
 class UserService:
-    VALID_ROLES = {"admin", "user"}
+    VALID_ROLES = frozenset(get_args(UserRole))
 
     def __init__(self, db: Session):
         self.db = db

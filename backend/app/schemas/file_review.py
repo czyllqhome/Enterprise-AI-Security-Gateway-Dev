@@ -2,6 +2,8 @@ from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel, Field
+from .pii import FilePiiResult
+from .image_recognition import ImageRecognitionResult
 
 
 class FileStorageSettingsResponse(BaseModel):
@@ -39,6 +41,8 @@ class FileReviewHit(BaseModel):
 
 
 class FileReviewResult(BaseModel):
+    pii_result: FilePiiResult = Field(default_factory=FilePiiResult)
+    image_recognition: ImageRecognitionResult | None = None
     # Legacy records have no proof of complete review and must be re-reviewed.
     review_decision: Literal["allow", "needs_confirmation", "block", "unknown"] = "unknown"
     total_chunks: int = 0
@@ -86,6 +90,7 @@ class UploadedFileListResponse(BaseModel):
 
 
 class FileReviewStatusResponse(BaseModel):
+    pii_result: FilePiiResult = Field(default_factory=FilePiiResult)
     id: int
     status: str
     phase: str

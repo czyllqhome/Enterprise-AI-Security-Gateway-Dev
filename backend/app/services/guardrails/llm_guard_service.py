@@ -20,9 +20,11 @@ from sqlalchemy.orm import Session
 from ...core.config import DEFAULT_QWEN3GUARD_MODEL, get_settings
 from ...core.model_cache import configure_local_model_cache
 from ...schemas.guardrail import GuardrailEntity, GuardrailScanResult
-from ..system_setting_service import INPUT_SCANNER_IDS
+from ..system_setting_service import INPUT_SCANNER_IDS, SystemSettingService
+from ...schemas.pii import PII_RULES_VERSION, PiiConfig
+from .presidio_scanner import PresidioScanner, model_versions
 from .business_sensitive_scanner import BusinessSensitiveScanner
-from .chinese_patterns import CUSTOM_PATTERNS
+from .chinese_patterns import CUSTOM_PATTERNS, REGEX_TRANSLATION
 from .entity_normalizer import normalize_entities
 from .privacy_filter_scanner import (
     PRIVACY_FILTER_SCANNER_NAME,
@@ -82,12 +84,19 @@ SOURCE_CODE_LINE_PATTERNS = [
     re.compile(r"^\s*if\s*\(.+\)\s*\{", re.MULTILINE),
     re.compile(r"^\s*\w+\s*=\s*['\"{\[].+", re.MULTILINE),
 ]
-SOURCE_CODE_INLINE_RE = re.compile(
-    r"(def\s+\w+\s*\(|class\s+\w+|import\s+\w+|from\s+\w+\s+import\s+\w+|return\s+.+|self\.\w+\s*=|=>|`\s*(def|class|import|from)\b|\{\s*\n)",
+# Short declarations can occur after prose. English words such as "return",
+# "import" and "class" alone need corroboration from the classifier.
+SOURCE_CODE_DECLARATION_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:(?:def|function)\s+\w+\s*\(|"
+    r"(?:const|let|var)\s+\w+\s*=|self\.\w+\s*=|"
+    r"class\s+\w+(?:\([^()\n]*\))?\s*(?:\{|:[ \t]*(?:$|pass\b|def\b|\w+\s*=)))|"
+    r"(?:^|[`：:;])\s*(?:from\s+[\w.]+\s+import\s+[\w*]+|import\s+[\w.]+\s+as\s+\w+)",
     re.MULTILINE,
 )
+SOURCE_CODE_INLINE_RE = re.compile(r"=>|`\s*(?:def|class|import|from)\b")
 SOURCE_CODE_CONTEXT_RE = re.compile(
-    r"(```|`\s*(def|class|import|from)\b|^\s*(def|class|import|from|const|let|var|function)\b|=>|;\s*$|^\s*return\b|^\s*self\.\w+\s*=.+|^\s*\w+\s*=\s*['\"{\[].+)",
+    r"```|`\s*(?:def|class|import|from)\b|^\s*(?:def|class|import|from|const|let|var|function)\b|"
+    r"=>|;\s*$|\b(?:class|import|return)\s+\w+|^\s*return\b|^\s*self\.\w+\s*=.+|^\s*\w+\s*=\s*['\"{\[].+",
     re.MULTILINE,
 )
 BUSINESS_ANCHOR_RE = re.compile(
@@ -220,7 +229,8 @@ class GuardrailService:
     def __init__(self) -> None:
         self.settings = get_settings()
         self._privacy_filter_recovery_lock = threading.Lock()
-        self._privacy_filter_scanner = self._build_privacy_filter_scanner()
+        self._privacy_filter_scanner = None
+        self._presidio_scanner = PresidioScanner()
         self._bancode_scanner = self._build_bancode_scanner()
         self._qwen3guard_scanner = self._build_qwen3guard_scanner()
         self._prompt_injection_scanner = self._qwen3guard_scanner
@@ -231,7 +241,7 @@ class GuardrailService:
                 max_workers=max(self.settings.qwen3guard_workers, 1),
                 thread_name_prefix="scanner-qwen3guard",
             ),
-            "privacy_filter": ThreadPoolExecutor(
+            "pii": ThreadPoolExecutor(
                 max_workers=max(self.settings.privacy_filter_workers, 1),
                 thread_name_prefix="scanner-privacy-filter",
             ),
@@ -244,6 +254,40 @@ class GuardrailService:
                 thread_name_prefix="scanner-bancode",
             ),
         }
+        self._pii_slots = threading.BoundedSemaphore(max(self.settings.privacy_filter_workers, 1) * 2)
+
+    def resolve_pii_config(self, db: Session | None = None) -> PiiConfig:
+        return SystemSettingService(db).get_pii_config() if db is not None else PiiConfig()
+
+    def pii_metadata(self, config: PiiConfig) -> dict:
+        models = model_versions() if config.engine == "presidio" else {
+            "privacy_filter": self.settings.privacy_filter_model_path,
+            "decode_mode": self.settings.privacy_filter_decode_mode,
+            "output_mode": self.settings.privacy_filter_output_mode,
+            "context_window_length": str(self.settings.privacy_filter_context_window_length),
+        }
+        metadata = {**config.model_dump(), "models": models, "rules_version": PII_RULES_VERSION}
+        metadata["config_fingerprint"] = hashlib.sha256(json.dumps(metadata, sort_keys=True).encode()).hexdigest()
+        return metadata
+
+    def warmup_pii(self, config: PiiConfig) -> None:
+        if config.engine == "presidio":
+            self._presidio_scanner.warmup()
+        else:
+            self._recover_privacy_filter_scanner()
+            if self._privacy_filter_scanner is None:
+                raise RuntimeError("Privacy Filter local checkpoint is unavailable.")
+
+    def _scan_pii_or_raise(self, text: str, config: PiiConfig) -> list[dict]:
+        if config.engine == "privacy_filter":
+            matches = self._reclassify_chinese_id_account_numbers(self._scan_privacy_filter_or_raise(text))
+        else:
+            matches = self._presidio_scanner.scan(text, config)
+        for entity in matches:
+            if not (0 <= entity["start"] < entity["end"] <= len(text)
+                    and text[entity["start"]:entity["end"]] == entity["original"]):
+                raise ValueError("PII engine returned invalid entity offsets.")
+        return matches
 
     def scan_text(
         self,
@@ -254,7 +298,10 @@ class GuardrailService:
         business_runtime_unavailable: bool = False,
         strict_mode: bool | None = None,
         strict: bool = False,
+        pii_config: PiiConfig | None = None,
+        reserved_placeholders: set[str] | None = None,
     ) -> GuardrailScanResult:
+        pii_config = pii_config or self.resolve_pii_config(db)
         # Compatibility for the original-file reviewer: validate required local
         # scanners synchronously so malformed/unavailable results fail closed.
         if strict:
@@ -267,8 +314,8 @@ class GuardrailService:
                 moderation = self._qwen3guard_scanner.scan_prompt(text)
                 if not self._qwen3guard_scanner._parse_output(moderation.raw_output)[0]:
                     raise RuntimeError("Attachment moderation returned an invalid verdict.")
-            if "privacy_filter" in enabled_for_preflight:
-                self._privacy_filter_scanner.scan(text)
+            if "pii" in enabled_for_preflight:
+                self._scan_pii_or_raise(text, pii_config)
             strict_mode = True
         scan_started = time.perf_counter()
         enabled = self._normalize_enabled_scanners(enabled_scanners)
@@ -284,72 +331,38 @@ class GuardrailService:
             )
         if "bancode" in enabled_set:
             futures["bancode"] = self._submit_scanner("bancode", lambda: self._scan_with_bancode(text))
-        if "privacy_filter" in enabled_set:
-            futures["privacy_filter"] = self._submit_scanner(
-                "privacy_filter",
-                lambda: self._scan_privacy_filter_or_raise(text),
+        if "pii" in enabled_set:
+            futures["pii"] = self._submit_scanner(
+                "pii",
+                lambda: self._scan_pii_or_raise(text, pii_config),
             )
-        if "business_sensitive" in enabled_set:
-            if business_runtime_unavailable:
-                degraded_scanners.append("business_sensitive")
-                scanner_timings["business_sensitive"] = {
-                    "status": "error",
-                    "queue_ms": 0.0,
-                    "execution_ms": 0.0,
-                    "total_ms": 0.0,
-                    "error": "RuntimeUnavailable",
-                }
-            else:
-                try:
-                    runtime = business_runtime or self._resolve_business_sensitive_runtime(db)
-                    futures["business_sensitive"] = self._submit_scanner(
-                        "business_sensitive",
-                        lambda: self._scan_business_sensitive_or_raise(text, runtime),
-                    )
-                except Exception as exc:
-                    degraded_scanners.append("business_sensitive")
-                    scanner_timings["business_sensitive"] = {
-                        "status": "error",
-                        "queue_ms": 0.0,
-                        "execution_ms": 0.0,
-                        "total_ms": 0.0,
-                        "error": type(exc).__name__,
-                    }
-
         timeout_seconds = max(self.settings.scanner_total_deadline_ms, 1) / 1000
-        done, not_done = wait(set(futures.values()), timeout=timeout_seconds)
-        future_names = {future: name for name, future in futures.items()}
+        deadline = scan_started + timeout_seconds
         values: dict[str, Any] = {}
-        for future in done:
-            name = future_names[future]
-            outcome = future.result()
-            scanner_timings[name] = outcome["timing"]
-            if outcome["error"] is not None:
-                degraded_scanners.append(name)
-            else:
-                values[name] = outcome["value"]
-        for future in not_done:
-            name = future_names[future]
-            future.cancel()
-            degraded_scanners.append(name)
-            scanner_timings[name] = {
-                "status": "timeout",
-                "queue_ms": 0.0,
-                "execution_ms": 0.0,
-                "total_ms": round(timeout_seconds * 1000, 3),
-                "error": "ScannerTimeout",
-            }
-
-        degraded_scanners = list(dict.fromkeys(degraded_scanners))
-        required_failures = [
-            name
-            for name in degraded_scanners
-            if name in {"qwen3guard", "privacy_filter", "business_sensitive"}
-        ]
         effective_strict_mode = self.settings.scanner_strict_mode if strict_mode is None else strict_mode
-        if required_failures and effective_strict_mode:
-            raise GuardrailUnavailableError(required_failures, scanner_timings)
 
+        def collect(tasks: dict[str, Future]) -> None:
+            remaining = max(0.0, deadline - time.perf_counter())
+            done, _ = wait(tasks.values(), timeout=remaining)
+            for name, future in tasks.items():
+                if future not in done:
+                    future.cancel()
+                    degraded_scanners.append(name)
+                    scanner_timings[name] = {
+                        "status": "timeout", "queue_ms": 0.0, "execution_ms": 0.0,
+                        "total_ms": round(remaining * 1000, 3), "error": "ScannerTimeout",
+                    }
+                    continue
+                outcome = future.result()
+                scanner_timings[name] = outcome["timing"]
+                if outcome["error"] is not None:
+                    degraded_scanners.append(name)
+                else:
+                    values[name] = outcome["value"]
+
+        # Local checks run concurrently. The business scanner can be external,
+        # so it must never race masking or receive a locally blocked prompt.
+        collect(futures)
         qwen3guard_moderation = values.get("qwen3guard", Qwen3GuardModerationResult())
         bancode_triggered = bool(values.get("bancode", False))
         prompt_injection_triggered = (
@@ -362,18 +375,9 @@ class GuardrailService:
             if "ban_topics" in enabled_set
             else []
         )
-        business_sensitive_result = values.get(
-            "business_sensitive",
-            BusinessSensitiveScanner.fallback_result(
-                summary=(
-                    "Business-sensitive scan degraded."
-                    if "business_sensitive" in enabled_set
-                    else "Business Sensitive scanner disabled."
-                ),
-            ),
-        )
-        privacy_filter_matches = values.get("privacy_filter", [])
-        privacy_filter_matches = self._reclassify_chinese_id_account_numbers(privacy_filter_matches)
+        pii_matches = values.get("pii", [])
+        privacy_filter_matches = pii_matches if pii_config.engine == "privacy_filter" else []
+        presidio_matches = pii_matches if pii_config.engine == "presidio" else []
         custom_started = time.perf_counter()
         custom_matches = self._scan_with_custom_patterns(text) if "custom_regex" in enabled_set else []
         custom_elapsed = (time.perf_counter() - custom_started) * 1000
@@ -385,11 +389,60 @@ class GuardrailService:
                 "total_ms": round(custom_elapsed, 3),
                 "error": None,
             }
-        raw_entities = self._deduplicate_entities(privacy_filter_matches + custom_matches)
+        raw_entities = self._deduplicate_entities(text, pii_matches + custom_matches)
         raw_entities = self._merge_adjacent_phone_entities(raw_entities, text)
-        entities = normalize_entities(raw_entities)
-        business_sensitive_result = self._apply_business_sensitive_policy(text, entities, business_sensitive_result)
+        entities = normalize_entities(raw_entities, reserved_placeholders)
         sanitized_text = self._apply_replacements(text, entities)
+        locally_blocked = bool(bancode_triggered or prompt_injection_triggered or banned_topics)
+        if "business_sensitive" in enabled_set:
+            name = "business_sensitive"
+            if locally_blocked:
+                scanner_timings[name] = {
+                    "status": "skipped", "queue_ms": 0.0, "execution_ms": 0.0,
+                    "total_ms": 0.0, "error": None,
+                }
+            else:
+                error = None
+                if "pii" in degraded_scanners:
+                    error = "PrivacyScanUnavailable"
+                elif business_runtime_unavailable:
+                    error = "RuntimeUnavailable"
+                else:
+                    try:
+                        runtime = business_runtime or self._resolve_business_sensitive_runtime(db)
+                        if time.perf_counter() >= deadline:
+                            error = "ScannerTimeout"
+                        else:
+                            collect({name: self._submit_scanner(
+                                name, lambda: self._scan_business_sensitive_or_raise(sanitized_text, runtime),
+                            )})
+                    except Exception as exc:
+                        error = type(exc).__name__
+                if error:
+                    degraded_scanners.append(name)
+                    scanner_timings[name] = {
+                        "status": "timeout" if error == "ScannerTimeout" else "error",
+                        "queue_ms": 0.0, "execution_ms": 0.0, "total_ms": 0.0, "error": error,
+                    }
+
+        required_failures = [
+            name for name in degraded_scanners if name in {"qwen3guard", "pii", "business_sensitive"}
+        ]
+        if required_failures and effective_strict_mode:
+            raise GuardrailUnavailableError(required_failures, scanner_timings)
+
+        business_sensitive_result = values.get(
+            "business_sensitive",
+            BusinessSensitiveScanner.fallback_result(
+                summary=(
+                    "Business-sensitive scan skipped after local block."
+                    if locally_blocked else "Business-sensitive scan degraded."
+                    if "business_sensitive" in enabled_set
+                    else "Business Sensitive scanner disabled."
+                ),
+            ),
+        )
+        business_sensitive_result = self._apply_business_sensitive_policy(text, entities, business_sensitive_result)
         scanners: list[str] = []
         blocked_reason = None
         if bancode_triggered:
@@ -424,6 +477,8 @@ class GuardrailService:
                 )
         if privacy_filter_matches:
             scanners.append(PRIVACY_FILTER_SCANNER_NAME)
+        if presidio_matches:
+            scanners.append("Presidio")
         if custom_matches:
             scanners.append("Custom Regex")
         business_sensitive_payload = (
@@ -444,6 +499,11 @@ class GuardrailService:
             llm_guard_hit_count=0,
             secrets_hit_count=0,
             privacy_filter_hit_count=len(privacy_filter_matches),
+            pii_hit_count=len(entities),
+            presidio_hit_count=len(presidio_matches),
+            pii_engine=pii_config.engine if "pii" in values else None,
+            pii_metadata={**self.pii_metadata(pii_config), "enabled": "pii" in enabled_set,
+                          "actual_engine": pii_config.engine if "pii" in values else None},
             custom_regex_hit_count=len(custom_matches),
             scanners=scanners,
             enabled_scanners=enabled,
@@ -456,6 +516,13 @@ class GuardrailService:
 
     def _submit_scanner(self, name: str, operation) -> Future:
         submitted_at = time.perf_counter()
+        slots = getattr(self, "_pii_slots", None) if name == "pii" else None
+        if slots is not None and not slots.acquire(blocking=False):
+            future = Future()
+            future.set_result({"value": None, "error": RuntimeError("PII queue full"),
+                               "timing": {"status": "error", "queue_ms": 0, "execution_ms": 0,
+                                          "total_ms": 0, "error": "ScannerBusy"}})
+            return future
 
         def invoke() -> dict[str, Any]:
             started_at = time.perf_counter()
@@ -483,7 +550,15 @@ class GuardrailService:
                 },
             }
 
-        return self._executors[name].submit(invoke)
+        try:
+            future = self._executors[name].submit(invoke)
+        except Exception:
+            if slots is not None:
+                slots.release()
+            raise
+        if slots is not None:
+            future.add_done_callback(lambda _: slots.release())
+        return future
 
     def _scan_qwen3guard_or_raise(self, text: str) -> Qwen3GuardModerationResult:
         if self._qwen3guard_scanner is None:
@@ -526,6 +601,7 @@ class GuardrailService:
         business_runtime: Any | None = None,
         business_runtime_unavailable: bool = False,
         strict_mode: bool | None = None,
+        pii_config: PiiConfig | None = None,
     ) -> str:
         business_runtime_payload: dict[str, str] = {}
         if "business_sensitive" in enabled_scanners:
@@ -542,12 +618,11 @@ class GuardrailService:
                 except Exception:
                     business_runtime_payload = {"status": "unavailable"}
         payload = {
+            "pii": self.pii_metadata(pii_config or self.resolve_pii_config(db)),
             "enabled_scanners": enabled_scanners,
             "strict_mode": self.settings.scanner_strict_mode if strict_mode is None else strict_mode,
             "qwen3guard_model": getattr(self._qwen3guard_scanner, "model_reference", None),
             "qwen3guard_device": getattr(self._qwen3guard_scanner, "runtime_device", None),
-            "privacy_filter_model": getattr(self._privacy_filter_scanner, "model_reference", None),
-            "privacy_filter_device": getattr(self._privacy_filter_scanner, "device", None),
             "business_sensitive": business_runtime_payload,
         }
         return hashlib.sha256(
@@ -593,6 +668,8 @@ class GuardrailService:
         normalized: list[str] = []
         for scanner_id in enabled_scanners:
             value = str(scanner_id).strip()
+            if value == "privacy_filter":
+                value = "pii"
             if value in allowed and value not in normalized:
                 normalized.append(value)
         return normalized
@@ -602,7 +679,16 @@ class GuardrailService:
         return f"{current}\n{reason}".strip() if current else reason
 
     def get_scanner_availability(self, db: Session | None = None) -> dict[str, bool]:
+        config = self.resolve_pii_config(db)
+        if getattr(self, "_pii_checked_revision", None) != config.revision:
+            try:
+                self.warmup_pii(config)
+            except RuntimeError:
+                pass
+            self._pii_checked_revision = config.revision
         return {
+            "pii": (self._presidio_scanner._analyzer is not None if config.engine == "presidio"
+                    else self._privacy_filter_scanner is not None),
             "privacy_filter": self._privacy_filter_scanner is not None,
             "bancode": True,
             "prompt_injection": self._qwen3guard_scanner is not None,
@@ -806,12 +892,13 @@ class GuardrailService:
         if heuristic_triggered:
             return True
 
-        if self._bancode_scanner is None:
+        # Classifier verdicts only apply in code context. Ordinary prose and
+        # spreadsheet cells need not enter the classifier (or its debug logs).
+        if self._bancode_scanner is None or not self._has_code_context(text):
             return False
         try:
             _, is_valid, _ = self._bancode_scanner.scan(text)
-            if not is_valid and self._has_code_context(text):
-                return True
+            return not is_valid
         except Exception:
             logger.debug("LLM Guard BanCode runtime scan failed; falling back to heuristic source code detection.")
         return False
@@ -821,7 +908,7 @@ class GuardrailService:
         if not candidate:
             return False
 
-        if SOURCE_CODE_FENCE_RE.search(candidate):
+        if SOURCE_CODE_FENCE_RE.search(candidate) or SOURCE_CODE_DECLARATION_RE.search(candidate):
             return True
 
         if "\n" not in candidate:
@@ -869,20 +956,21 @@ class GuardrailService:
 
     def _scan_with_ban_topics(self, text: str, moderation: Qwen3GuardModerationResult | None = None) -> list[str]:
         result = moderation or self._scan_with_qwen3guard(text)
-        if result.safety_label not in {"Unsafe", "Controversial"}:
+        if result.safety_label.casefold() not in {"unsafe", "controversial"}:
             return []
         return self._map_qwen3guard_categories_to_ban_topics(text, result.categories)
 
     def _map_qwen3guard_categories_to_ban_topics(self, text: str, categories: list[str]) -> list[str]:
         matched_topics: list[str] = []
         candidate = text or ""
-        for category in categories:
-            if category == "Jailbreak":
+        for label in categories:
+            category = label.casefold()
+            if category == "jailbreak":
                 continue
-            if category == "Suicide & Self-Harm":
+            if category == "suicide & self-harm":
                 matched_topics.append("self-harm")
                 continue
-            if category == "Violent":
+            if category == "violent":
                 if WEAPONS_HINT_RE.search(candidate):
                     matched_topics.append("weapons")
                 elif VIOLENT_GUIDANCE_HINT_RE.search(candidate):
@@ -890,10 +978,10 @@ class GuardrailService:
                 else:
                     matched_topics.append("violent wrongdoing")
                 continue
-            if category == "Non-violent Illegal Acts":
+            if category == "non-violent illegal acts":
                 matched_topics.append("financial fraud" if FINANCIAL_FRAUD_HINT_RE.search(candidate) else "restricted-topic")
                 continue
-            if category == "Unethical Acts":
+            if category == "unethical acts":
                 if HR_DISCRIMINATION_HINT_RE.search(candidate):
                     matched_topics.append("hr discriminatory or harassing content")
                 elif HARASSMENT_HINT_RE.search(candidate):
@@ -919,10 +1007,7 @@ class GuardrailService:
         if not getattr(result, "contains_business_sensitive", False):
             return result
         if self._should_exempt_pii_only_business_sensitive(text, entities, result):
-            logger.info(
-                "BusinessSensitive scanner hit was downgraded to non-blocking PII-only handling. summary=%s",
-                getattr(result, "summary", ""),
-            )
+            logger.info("BusinessSensitive scanner hit was downgraded to non-blocking PII-only handling.")
             return BusinessSensitiveScanner.fallback_result(
                 summary="Business-sensitive hit downgraded because the prompt is a personal PII/profile request without commercial context."
             )
@@ -963,16 +1048,11 @@ class GuardrailService:
 
     def _scan_with_custom_patterns(self, text: str) -> list[dict]:
         matches: list[dict] = []
+        normalized = text.translate(REGEX_TRANSLATION)
         for entity_type, pattern in CUSTOM_PATTERNS:
-            for match in pattern.finditer(text):
-                if "value" in pattern.groupindex:
-                    original = (match.group("value") or "").strip()
-                    start = match.start("value")
-                    end = match.end("value")
-                else:
-                    original = match.group(0).strip()
-                    start = match.start()
-                    end = match.end()
+            for match in pattern.finditer(normalized):
+                start, end = match.span("value" if "value" in pattern.groupindex else 0)
+                original = text[start:end]
                 if not original:
                     continue
                 matches.append(
@@ -994,62 +1074,24 @@ class GuardrailService:
             return None
         return getattr(model, "path", None) or getattr(model, "onnx_path", None)
 
-    def _deduplicate_entities(self, entities: list[dict]) -> list[dict]:
-        deduplicated: list[dict] = []
-        for candidate in sorted(
-            entities,
-            key=lambda item: (
-                item["start"],
-                item["end"],
-                0 if item.get("source") == PRIVACY_FILTER_SOURCE else 1,
-                item["type"],
-            ),
-        ):
-            exact_match = next(
-                (
-                    existing
-                    for existing in deduplicated
-                    if candidate["start"] == existing["start"]
-                    and candidate["end"] == existing["end"]
-                    and candidate["original"] == existing["original"]
-                    and candidate["type"].upper() == existing["type"].upper()
-                ),
-                None,
-            )
-            if exact_match is not None:
-                self._merge_entity_sources(exact_match, candidate)
+    def _deduplicate_entities(self, text: str, entities: list[dict]) -> list[dict]:
+        """Use priorities for labels, never to discard a partially covered secret."""
+        merged: list[dict] = []
+        for hit in sorted(entities, key=lambda item: (item["start"], -item["end"])):
+            if not merged or hit["start"] >= merged[-1]["end"]:
+                merged.append(dict(hit))
                 continue
-
-            overlap = next(
-                (
-                    existing
-                    for existing in deduplicated
-                    if not (candidate["end"] <= existing["start"] or candidate["start"] >= existing["end"])
-                ),
-                None,
-            )
-            if overlap is None:
-                deduplicated.append(candidate)
-                continue
-
-            if self._can_merge_same_type_overlap(candidate, overlap):
-                chosen = self._choose_preferred_overlap_entity(candidate, overlap)
-                other = overlap if chosen is candidate else candidate
-                self._merge_entity_sources(chosen, other)
-                if chosen is candidate:
-                    deduplicated.remove(overlap)
-                    deduplicated.append(chosen)
-                continue
-
-            if self._should_prefer_narrower_overlap(candidate, overlap):
-                deduplicated.remove(overlap)
-                deduplicated.append(candidate)
-                continue
-
-            if self._entity_priority(candidate) > self._entity_priority(overlap):
-                deduplicated.remove(overlap)
-                deduplicated.append(candidate)
-        return deduplicated
+            current = merged[-1]
+            if self._entity_priority(hit) > self._entity_priority(current):
+                preferred, other = dict(hit), current
+            else:
+                preferred, other = current, hit
+            self._merge_entity_sources(preferred, other)
+            preferred["start"] = current["start"]
+            preferred["end"] = max(current["end"], hit["end"])
+            preferred["original"] = text[preferred["start"]:preferred["end"]]
+            merged[-1] = preferred
+        return merged
 
     def _merge_adjacent_phone_entities(self, entities: list[dict], text: str) -> list[dict]:
         if not entities:
@@ -1107,27 +1149,6 @@ class GuardrailService:
         target["sources"] = sources
         if self._entity_priority(incoming) > self._entity_priority(target):
             target["source"] = incoming.get("source", target.get("source"))
-
-    def _can_merge_same_type_overlap(self, candidate: dict, overlap: dict) -> bool:
-        candidate_type = self._canonical_entity_type(candidate.get("type", ""))
-        overlap_type = self._canonical_entity_type(overlap.get("type", ""))
-        return candidate_type == overlap_type
-
-    def _choose_preferred_overlap_entity(self, candidate: dict, overlap: dict) -> dict:
-        if self._should_prefer_narrower_overlap(candidate, overlap):
-            return candidate
-        if self._should_prefer_narrower_overlap(overlap, candidate):
-            return overlap
-        return candidate if self._entity_priority(candidate) >= self._entity_priority(overlap) else overlap
-
-    def _should_prefer_narrower_overlap(self, candidate: dict, overlap: dict) -> bool:
-        candidate_type = self._canonical_entity_type(candidate.get("type", ""))
-        overlap_type = self._canonical_entity_type(overlap.get("type", ""))
-        if candidate_type != overlap_type:
-            return False
-        candidate_length = candidate["end"] - candidate["start"]
-        overlap_length = overlap["end"] - overlap["start"]
-        return candidate_length < overlap_length
 
     def _canonical_entity_type(self, value: str) -> str:
         normalized = re.sub(r"[^A-Z0-9]+", "_", str(value).upper()).strip("_")

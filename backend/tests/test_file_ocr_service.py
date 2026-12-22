@@ -1,5 +1,8 @@
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
 
 from app.services.file_ocr_service import FileOCRService
 
@@ -49,3 +52,14 @@ def test_missing_model_directories_are_given_to_paddle_for_download(tmp_path):
     resolved = service._resolve_model_dir(str(tmp_path / "missing"), tmp_path / "fallback")
 
     assert resolved == str((tmp_path / "missing").resolve())
+
+
+@pytest.mark.parametrize("detected,can_review", [([None], True), ([[[[1, 2]]]], False), (None, False)])
+def test_empty_recognition_requires_a_successful_empty_detection_for_visual_review(detected, can_review):
+    service = FileOCRService.__new__(FileOCRService)
+    service._ocr_engine = SimpleNamespace(ocr=Mock(side_effect=[[None], detected]))
+    if can_review:
+        assert service.read_image("test.png", verify_empty=True) == ""
+    else:
+        with pytest.raises(ValueError):
+            service.read_image("test.png", verify_empty=True)

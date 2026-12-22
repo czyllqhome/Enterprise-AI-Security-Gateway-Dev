@@ -5,6 +5,7 @@ import pytest
 from app.schemas.file_review import FileReviewResult
 from app.schemas.file_review_runtime import ExtractedDocument, ExtractedSegmentPayload
 from app.schemas.guardrail import GuardrailScanResult
+from app.schemas.pii import PiiConfig
 from app.services.file_review_scanner import FileReviewScanner
 from app.services.original_file_review import review_original_document
 
@@ -20,7 +21,7 @@ def run_review(*, complete=True, private=False, failure=False, enabled=None):
     if failure:
         guard.scan_text.side_effect = RuntimeError("scanner unavailable")
     result = review_original_document(document, scanner, guard,
-        ["custom_regex", "business_sensitive"] if enabled is None else enabled, None)
+        ["pii", "custom_regex", "business_sensitive"] if enabled is None else enabled, None)
     return result, guard
 
 
@@ -30,7 +31,7 @@ def test_complete_original_requires_business_and_privacy_review():
     # The original-file layer evaluates degraded_scanners itself so definite
     # findings can still block while degraded clean scans remain unknown.
     assert guard.scan_text.call_args.kwargs["strict_mode"] is False
-    assert guard.scan_text.call_args.kwargs["enabled_scanners"] == ["custom_regex"]
+    assert guard.scan_text.call_args.kwargs["enabled_scanners"] == ["pii", "custom_regex"]
 
 
 def test_privacy_finding_blocks_original_instead_of_sending_sanitized_text():
@@ -58,10 +59,10 @@ def test_disabled_privacy_checks_cannot_approve_original_file():
 def test_strict_privacy_mode_propagates_runtime_failure():
     from app.services.guardrails.llm_guard_service import GuardrailService
     service = GuardrailService.__new__(GuardrailService)
-    service.get_scanner_availability = lambda **kw: {"privacy_filter": True}
+    service.get_scanner_availability = lambda **kw: {"pii": True}
     service._privacy_filter_scanner = SimpleNamespace(scan=Mock(side_effect=RuntimeError("offline")))
     with pytest.raises(RuntimeError, match="offline"):
-        service.scan_text("text", enabled_scanners=["privacy_filter"], strict=True)
+        service.scan_text("text", enabled_scanners=["privacy_filter"], strict=True, pii_config=PiiConfig(engine="privacy_filter"))
 
 
 def test_strict_moderation_rejects_unparseable_verdict():

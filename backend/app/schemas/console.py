@@ -52,6 +52,7 @@ class ConsoleScannersResponse(BaseModel):
     enabled_scanners: list[str]
     strict_mode: bool
     business_sensitive_config: BusinessSensitiveScannerConfig | None = None
+    pii_config: dict | None = None
 
 
 class ConsoleScannersUpdateRequest(BaseModel):
@@ -65,6 +66,9 @@ class BusinessSensitiveScannerConfigUpdateRequest(BaseModel):
 
 
 class LastScanResponse(BaseModel):
+    pii_hit_count: int | None = None
+    presidio_hit_count: int | None = None
+    pii_metadata: dict | None = None
     id: int | None
     session_id: int | None
     username: str | None
