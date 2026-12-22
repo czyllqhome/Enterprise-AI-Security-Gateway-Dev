@@ -2,6 +2,7 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import { Navigate, RouterProvider, createBrowserRouter } from "react-router-dom";
 import { AuthProvider, useAuth } from "./state/AuthContext";
+import { canViewAdmin, homePath } from "./utils/roles";
 import { LoginPage } from "./pages/LoginPage";
 import { MicrosoftCallbackPage } from "./pages/MicrosoftCallbackPage";
 import { ChatPage } from "./pages/ChatPage";
@@ -14,22 +15,25 @@ import { LogsPage } from "./pages/admin/LogsPage";
 import { TokenUsagePage } from "./pages/admin/TokenUsagePage";
 import { ConfigurationPage } from "./pages/admin/ConfigurationPage";
 import "./styles.css";
+import "./chat.css";
+import "./admin-pages.css";
+import "./insights.css";
 
 function RootRedirect() {
   const { user, bootstrapped } = useAuth();
   if (!bootstrapped) {
-    return <div className="screen-loader">Loading...</div>;
+    return <div className="screen-loader" role="status">正在加载工作台…</div>;
   }
   if (!user) {
     return <Navigate to="/login" replace />;
   }
-  return <Navigate to={user.role === "admin" ? "/admin" : "/app/chat"} replace />;
+  return <Navigate to={homePath(user)} replace />;
 }
 
 function RequireAuth({ children }: { children: React.ReactNode }) {
   const { user, bootstrapped } = useAuth();
   if (!bootstrapped) {
-    return <div className="screen-loader">Loading...</div>;
+    return <div className="screen-loader" role="status">正在加载工作台…</div>;
   }
   if (!user) {
     return <Navigate to="/login" replace />;
@@ -40,12 +44,12 @@ function RequireAuth({ children }: { children: React.ReactNode }) {
 function RequireAdmin({ children }: { children: React.ReactNode }) {
   const { user, bootstrapped } = useAuth();
   if (!bootstrapped) {
-    return <div className="screen-loader">Loading...</div>;
+    return <div className="screen-loader" role="status">正在加载工作台…</div>;
   }
   if (!user) {
     return <Navigate to="/login" replace />;
   }
-  if (user.role !== "admin") {
+  if (!canViewAdmin(user)) {
     return <Navigate to="/app/chat" replace />;
   }
   return <>{children}</>;

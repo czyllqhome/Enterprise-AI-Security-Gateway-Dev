@@ -5,22 +5,38 @@ from pathlib import Path
 import zipfile
 
 from ..core.config import get_settings
+from ..schemas.pii import PII_RULES_VERSION, PiiConfig
+from ..schemas.image_recognition import ImageRecognitionConfig
+from .guardrails.presidio_scanner import model_versions
 
 
 def sha256(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
 
 
-def review_policy_hash(enabled_scanners: list[str], business_config: dict[str, str] | None = None) -> str:
+def review_policy_hash(enabled_scanners: list[str], business_config: dict[str, str] | None = None,
+                       pii_config: PiiConfig | None = None, image_config: ImageRecognitionConfig | None = None) -> str:
     settings = get_settings()
     # Includes model/threshold/cache configuration; only the hash is persisted.
     config = settings.model_dump(mode="json")
     relevant = {k: v for k, v in config.items() if k.startswith((
-        "file_review_", "file_ocr_", "privacy_filter_", "qwen3guard_", "business_sensitive_",
+        "file_review_", "file_ocr_", "privacy_filter_", "qwen3guard_", "business_sensitive_", "pii_",
     ))}
-    return sha256(json.dumps({"version": 3, "scanners": sorted(enabled_scanners), "config": relevant,
+    if image_config is not None:
+        # Version the visual classifier independently from PDF and Office review.
+        relevant["image_recognition_v2"] = image_config.model_dump(mode="json")
+    pii_config = pii_config or PiiConfig()
+    return sha256(json.dumps({"version": 4, "scanners": sorted(set("pii" if s == "privacy_filter" else s for s in enabled_scanners)), "config": relevant,
+                              "pii": pii_config.model_dump(), "pii_rules": PII_RULES_VERSION,
+                              "pii_models": model_versions() if pii_config.engine == "presidio" else {},
                               "business_runtime": business_config or {}},
                              sort_keys=True, ensure_ascii=True).encode())
+
+
+def current_file_review_policy(settings_service, mime_type: str) -> str:
+    image_config = settings_service.get_saved_image_recognition_config() if mime_type.startswith("image/") else None
+    return review_policy_hash(settings_service.get_enabled_scanners(), settings_service.get_business_sensitive_config(),
+                              settings_service.get_pii_config(), image_config)
 
 
 def verify_mime(filename: str, content: bytes) -> str:

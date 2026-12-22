@@ -20,6 +20,7 @@ class ProviderCredentialResponse(BaseModel):
     base_url: str
     default_model: str
     models: list[str]
+    attachment_mime_types_by_model: dict[str, list[str]] = Field(default_factory=dict)
     updated_at: datetime | None = None
 
 

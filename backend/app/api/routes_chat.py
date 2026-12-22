@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from fastapi.responses import StreamingResponse
 
-from ..core.auth import get_current_user
+from ..core.auth import get_current_user, is_demo_admin
 from ..core.db import get_db
 from ..models.user import User
 from ..schemas.messages import AssistantReplyResponse, ChatConfirmRequest, ChatPreviewRequest, ChatPreviewResponse
@@ -17,6 +17,12 @@ from ..services.session_service import SessionNotFoundError
 
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
+_PROVIDER_ERROR = "当前平台未能处理请求，请检查附件支持情况或联系管理员。"
+
+
+def _provider_error(user: User, exc: Exception) -> str:
+    # Provider exceptions can include the model identifier and endpoint URL.
+    return _PROVIDER_ERROR if is_demo_admin(user) else str(exc)
 
 
 @router.post("/preview", response_model=ChatPreviewResponse)
@@ -27,19 +33,31 @@ def preview_message(
     db: Session = Depends(get_db),
 ) -> ChatPreviewResponse:
     try:
-        result = ChatService(db).preview_message(payload, username=current_user.username)
+        demo = is_demo_admin(current_user)
+        result = ChatService(db).preview_message(payload, username=current_user.username, hide_engine_details=demo)
         response.headers["Server-Timing"] = f"scanner;dur={result.scan_duration_ms:.3f}"
+        if demo:
+            result.pii_engine = "pii" if result.pii_engine else None
+            result.privacy_filter_hit_count = result.presidio_hit_count = 0
+            result.scanners = [
+                "PII" if name in {"Privacy Filter", "Presidio"} else name for name in result.scanners
+            ]
+            if "qwen3guard" in result.degraded_scanners:
+                result.degraded_scanners.remove("qwen3guard")
+                result.degraded_scanners.extend(
+                    rule for rule in result.enabled_scanners if rule in {"prompt_injection", "ban_topics"}
+                )
         return result
     except SessionNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except GuardrailViolationError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except (LLMProviderError, ProviderCredentialNotFoundError, ValueError) as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=_provider_error(current_user, exc)) from exc
     except GuardrailUnavailableError as exc:
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail=str(exc),
+            detail="必要的检测规则暂不可用，请稍后重试。" if is_demo_admin(current_user) else str(exc),
             headers={"Retry-After": "3"},
         ) from exc
 
@@ -59,7 +77,7 @@ def confirm_message(
     except GuardrailViolationError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except (LLMProviderError, ProviderCredentialNotFoundError, ValueError) as exc:
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=_provider_error(current_user, exc)) from exc
 
 
 @router.post("/confirm/stream", status_code=status.HTTP_200_OK)
@@ -68,6 +86,7 @@ def confirm_message_stream(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> StreamingResponse:
+    demo = is_demo_admin(current_user)
     try:
         events = ChatService(db).confirm_message_stream(payload, username=current_user.username)
     except SessionNotFoundError as exc:
@@ -77,10 +96,12 @@ def confirm_message_stream(
     except GuardrailViolationError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     except (LLMProviderError, ProviderCredentialNotFoundError, ValueError) as exc:
-        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=_provider_error(current_user, exc)) from exc
 
     def encode_events():
         for event in events:
+            if demo and event["event"] == "error":
+                event = {**event, "detail": _PROVIDER_ERROR}
             yield json.dumps(event, ensure_ascii=False, separators=(",", ":")) + "\n"
 
     return StreamingResponse(

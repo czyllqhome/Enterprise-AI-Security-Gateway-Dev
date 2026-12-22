@@ -1,0 +1,60 @@
+[
+  {
+    "text": "My name is Jane Smith.",
+    "entities": [
+      {
+        "start": 11,
+        "end": 21,
+        "type": "PERSON"
+      }
+    ]
+  },
+  {
+    "text": "Email alice@example.com for details.",
+    "entities": [
+      {
+        "start": 6,
+        "end": 23,
+        "type": "EMAIL_ADDRESS"
+      }
+    ]
+  },
+  {
+    "text": "姓名：张三，邮箱 alice@example.com。",
+    "entities": [
+      {
+        "start": 3,
+        "end": 5,
+        "type": "PERSON"
+      },
+      {
+        "start": 9,
+        "end": 26,
+        "type": "EMAIL_ADDRESS"
+      }
+    ]
+  },
+  {
+    "text": "My name is Jane Smith. 姓名：张三。",
+    "entities": [
+      {
+        "start": 11,
+        "end": 21,
+        "type": "PERSON"
+      },
+      {
+        "start": 26,
+        "end": 28,
+        "type": "PERSON"
+      }
+    ]
+  },
+  {
+    "text": "请说明企业安全网关的基本作用。",
+    "entities": []
+  },
+  {
+    "text": "Explain how a secure gateway works.",
+    "entities": []
+  }
+]

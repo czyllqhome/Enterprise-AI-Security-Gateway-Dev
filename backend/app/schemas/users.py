@@ -5,6 +5,9 @@ from uuid import UUID
 from pydantic import BaseModel, Field
 
 
+UserRole = Literal["user", "admin", "admin_demo"]
+
+
 class UserResponse(BaseModel):
     auth_source: str = "local"
     id: int
@@ -41,7 +44,7 @@ class MicrosoftUserCreateRequest(BaseModel):
     tenant_id: UUID
     object_id: UUID
     display_name: str = Field(min_length=1, max_length=128, pattern=r"\S")
-    role: Literal["user", "admin"] = "user"
+    role: UserRole = "user"
     is_active: bool = True
 
 

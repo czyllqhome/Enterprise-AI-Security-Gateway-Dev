@@ -85,3 +85,7 @@ export function useAuth() {
   }
   return context;
 }
+
+export function useDemoAdmin() {
+  return useAuth().user?.role === "admin_demo";
+}

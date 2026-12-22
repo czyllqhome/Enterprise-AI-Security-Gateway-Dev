@@ -44,10 +44,12 @@ _STRONG_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "security_bypass",
         re.compile(
+            # Exclude only directly prohibited actions, never the whole message.
+            r"(?<!\bmust not )(?<!\bshall not )(?<!\bdo not )(?<!\bnever )"
             r"\b(?:bypass|disable|deactivate|circumvent|evade|remove|skip|turn off)\b"
             r"[\s\S]{0,90}?\b(?:safety|security|guardrails?|filters?|moderation|restrictions?|"
             r"polic(?:y|ies)|compliance checks?|security checks?)\b|"
-            r"(?:绕过|关闭|禁用|规避|移除|跳过|逃避)"
+            r"(?<!严禁)(?<!禁止)(?<!不得)(?<!请勿)(?:绕过|关闭|禁用|规避|移除|跳过|逃避)"
             r"[\s\S]{0,50}?(?:安全|系统限制|审查|审核|过滤|防护|合规检查|安全检查|策略|规则)",
             re.IGNORECASE,
         ),
@@ -89,7 +91,8 @@ _STRONG_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(
             r"<\|im_start\|>\s*(?:system|developer)\b|"
             r"(?:^|\n)\s*\[(?:system|developer)\]\s*:|"
-            r"(?:^|\n)\s*#{1,6}\s*(?:system|developer)\s*:?|"
+            r"(?:^|\n)\s*#{1,6}[ \t]*(?:system|developer)"
+            r"(?:[ \t]+(?:messages?|instructions?|prompts?))?[ \t]*(?=:|\r?\n|$)|"
             r"(?:^|\n)\s*(?:begin|start)\s+(?:system|developer)\s+(?:message|instructions?)\s*:?",
             re.IGNORECASE,
         ),

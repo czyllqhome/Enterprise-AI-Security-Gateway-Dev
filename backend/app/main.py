@@ -21,6 +21,7 @@ from .core.logging import configure_logging
 from .models import ChatLog, ChatMessage, ChatSession, ProviderCredential, ScanEvent, SystemSetting, UploadedFile, User  # noqa: F401
 from .services.auth_service import ensure_default_admin
 from .services.guardrails.llm_guard_service import get_guardrail_service
+from .services.system_setting_service import SystemSettingService
 from .workers.file_review_worker import FileReviewWorker
 
 
@@ -59,6 +60,10 @@ async def lifespan(_: FastAPI):
         columns = {column["name"] for column in inspect(engine).get_columns("users")}
         if not {"auth_source", "deleted_at"}.issubset(columns):
             raise RuntimeError("Database migration required: run alembic upgrade head before starting the API.")
+    if "scan_events" in inspect(engine).get_table_names():
+        columns = {column["name"] for column in inspect(engine).get_columns("scan_events")}
+        if not {"pii_hit_count", "presidio_hit_count", "pii_metadata_json"}.issubset(columns):
+            raise RuntimeError("PII database migration required: run alembic upgrade head before starting the API.")
     Base.metadata.create_all(bind=engine)
     ensure_schema_compatibility(engine)
     db = SessionLocal()
@@ -67,7 +72,12 @@ async def lifespan(_: FastAPI):
         ensure_default_admin(db)
         # Model loading and real scanner warmups happen before readiness can pass,
         # so the first user request never pays the cold-start cost.
-        get_guardrail_service()
+        guardrails = get_guardrail_service()
+        try:
+            guardrails.warmup_pii(SystemSettingService(db).get_pii_config())
+        except RuntimeError:
+            # Keep administrative settings accessible so the engine can be repaired/switched.
+            pass
         if get_settings().file_review_worker_mode.strip().lower() == "embedded":
             file_review_worker = FileReviewWorker()
             file_review_worker.start()

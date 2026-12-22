@@ -1,6 +1,7 @@
 """Microsoft OIDC transport and single-use, browser-bound login transactions."""
 import hashlib
 import logging
+import re
 import secrets
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
@@ -31,6 +32,17 @@ ERRORS = {
     "not_authorized": "此 Microsoft 账号未获授权或已被禁用，请联系管理员。",
     "authentication_failed": "Microsoft 身份验证失败，请重新登录。",
 }
+
+
+def log_provider_failure(stage: str, response: dict) -> None:
+    # Never log the callback URL, raw description, or token response.
+    match = re.search(r"\bAADSTS[0-9]{4,10}\b", str(response.get("error_description", "")))
+    error = response.get("error")
+    if error not in ("invalid_client", "invalid_grant", "invalid_request", "access_denied",
+                     "unauthorized_client", "invalid_scope", "temporarily_unavailable", "server_error"):
+        error = "unknown"
+    logging.getLogger(__name__).warning("Microsoft %s failed: %s (%s)", stage, error,
+                                        match.group() if match else "no AADSTS code")
 
 
 class MicrosoftAuthError(Exception):
@@ -134,9 +146,11 @@ class MicrosoftAuthService:
         self.db.execute(update(Transaction).where(Transaction.id == row.id).values(flow=None))
         self.db.commit()
         if params.get("error"):
+            log_provider_failure("authorization", params)
             raise MicrosoftAuthError("cancelled" if params["error"] == "access_denied" else "authentication_failed")
         result = client().acquire_token_by_auth_code_flow(flow, params)
         if "id_token" not in result:
+            log_provider_failure("token exchange", result)
             raise MicrosoftAuthError("authentication_failed")
         # MSAL sends a SHA-256 nonce on the wire; the saved flow holds its preimage.
         claims = validate_id_token(result["id_token"], digest(flow["nonce"]))

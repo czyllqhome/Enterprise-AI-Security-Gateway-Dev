@@ -14,6 +14,15 @@ from .openai_client import OpenAIClient
 _CLIENT_CACHE: "OrderedDict[tuple, object]" = OrderedDict()
 _CLIENT_CACHE_LOCK = threading.Lock()
 _CLIENT_CACHE_MAX_SIZE = 32
+_OPENAI_COMPATIBLE_PROVIDERS = {"openai", "qwen", "openrouter"}
+
+
+def get_attachment_capabilities(provider: str) -> dict[str, list[str]]:
+    """Only adapters using OpenAIClient support original files via this allowlist."""
+    normalized = provider.lower()
+    if normalized not in _OPENAI_COMPATIBLE_PROVIDERS:
+        return {}
+    return get_settings().attachment_capabilities.get(normalized, {})
 
 
 def _cached_client(key: tuple, factory):
@@ -31,7 +40,7 @@ def _cached_client(key: tuple, factory):
 
 def get_llm_client(provider: str, db: Session | None = None):
     normalized = provider.lower()
-    if normalized in {"openai", "qwen", "openrouter"}:
+    if normalized in _OPENAI_COMPATIBLE_PROVIDERS:
         if db is None:
             raise ProviderCredentialNotFoundError(f"No database session was provided for provider '{provider}'.")
         credential = ProviderCredentialService(db).require_credential(normalized)
@@ -41,6 +50,7 @@ def get_llm_client(provider: str, db: Session | None = None):
                 "HTTP-Referer": "http://127.0.0.1:5173",
                 "X-OpenRouter-Title": "Enterprise AI Security Gateway",
             }
+        capabilities = get_attachment_capabilities(normalized)
         key = (
             normalized,
             credential.base_url,
@@ -49,7 +59,7 @@ def get_llm_client(provider: str, db: Session | None = None):
             tuple(sorted((default_headers or {}).items())),
             tuple(
                 (model, tuple(mimes))
-                for model, mimes in sorted(get_settings().attachment_capabilities.get(normalized, {}).items())
+                for model, mimes in sorted(capabilities.items())
             ),
         )
         return _cached_client(
@@ -59,7 +69,7 @@ def get_llm_client(provider: str, db: Session | None = None):
                 base_url=credential.base_url,
                 provider_label=credential.display_name,
                 default_headers=default_headers,
-                attachment_capabilities=get_settings().attachment_capabilities.get(normalized, {}),
+                attachment_capabilities=capabilities,
             ),
         )
     if normalized == "bedrock":

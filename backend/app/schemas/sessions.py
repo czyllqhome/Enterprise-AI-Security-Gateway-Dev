@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from .messages import MessageResponse
 
@@ -14,7 +14,7 @@ class SessionCreateRequest(BaseModel):
 
 class SessionSettingsUpdateRequest(BaseModel):
     provider: str
-    model: str
+    model: str = ""
 
 
 class SessionSummary(BaseModel):
@@ -23,6 +23,7 @@ class SessionSummary(BaseModel):
     created_by: str
     provider: str
     model: str
+    attachment_mime_types: list[str] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime
 

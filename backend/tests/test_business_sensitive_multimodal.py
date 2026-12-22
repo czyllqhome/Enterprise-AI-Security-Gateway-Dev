@@ -85,7 +85,7 @@ def test_medium_multimodal_result_requires_confirmation():
     assert result.hits[0].category == "pricing"
 
 
-def test_office_embedded_image_fails_closed_fast_path(tmp_path):
+def test_office_embedded_image_requires_complete_local_ocr(tmp_path):
     from docx import Document
     from PIL import Image
     from app.services.file_extraction_service import FileExtractionService
@@ -100,7 +100,7 @@ def test_office_embedded_image_fails_closed_fast_path(tmp_path):
 
     extracted = FileExtractionService(SimpleNamespace(image_to_text=lambda _: "")).extract(document_path)
     assert not extracted.coverage_complete
-    assert any("save the file as PDF" in issue for issue in extracted.coverage_issues)
+    assert any("OCR coverage is incomplete" in issue for issue in extracted.coverage_issues)
     assert extracted.visual_units == []
 
 

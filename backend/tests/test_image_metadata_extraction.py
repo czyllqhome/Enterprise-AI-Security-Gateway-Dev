@@ -13,5 +13,6 @@ def test_png_dpi_metadata_does_not_look_like_a_bank_card(tmp_path):
     ocr = SimpleNamespace(image_to_text=lambda _: "Animal Welfare Institute\nANIMALS101\nELEPHANTS")
 
     document = FileExtractionService(ocr_service=ocr).extract(path)
-    assert all(segment.location != "Image metadata" for segment in document.segments)
+    assert any(segment.location == "Image metadata" for segment in document.segments)
+    assert "143.993" in document.plain_text or "143.992" in document.plain_text
     assert "ELEPHANTS" in document.plain_text

@@ -30,6 +30,13 @@ LABEL_TYPE_MAP = {
 CHINESE_NAME_HINT_RE = re.compile(r"(姓名|联系人|员工|客户|人员|负责人|申请人)")
 PHONE_HINT_RE = re.compile(r"(电话|手机|手机号|联系方式|mobile|phone|tel)", re.IGNORECASE)
 DIGIT_HEAVY_RE = re.compile(r"\+?\d(?:[\d\s\-()]){6,}\d")
+REPORTING_PERIOD_RE = re.compile(
+    r"(?:盘点|统计|报表|报告|审计|结算|财务)(?:期间|周期|范围|覆盖|区间|年度)"
+    r"[ \t:：为从]*([0-9]{4}-[0-9]{2}-[0-9]{2})[ \t]*(?:至|到|~)[ \t]*([0-9]{4}-[0-9]{2}-[0-9]{2})"
+)
+SECTION_HEADING_RE = re.compile(r"(?m)^[0-9]{1,2}[ \t]{2,}[\u4e00-\u9fff]{2,16}[ \t]*\r?$")
+NUMBERED_FILENAME_RE = re.compile(r"(?i)[0-9]{1,2}[-_][\u4e00-\u9fff]+\.(?:pdf|docx|xlsx|pptx)")
+DOCUMENT_MARK_RE = re.compile(r"(?:部|组|处|室|中心)[ \t]+/[ \t]+(?:部门留存|内部传阅|内部使用|公开发布|公开通知)")
 
 
 class PrivacyFilterScanner:
@@ -80,6 +87,8 @@ class PrivacyFilterScanner:
 
     def _extract_matches(self, candidate: str, result, *, offset: int = 0) -> list[dict]:
         matches: list[dict] = []
+        non_private_dates = {m.span(i) for m in REPORTING_PERIOD_RE.finditer(candidate) for i in (1, 2)}
+        non_private_dates.update(m.span() for m in SECTION_HEADING_RE.finditer(candidate))
         for span in getattr(result, "detected_spans", ()) or ():
             label = str(getattr(span, "label", "") or "")
             entity_type = LABEL_TYPE_MAP.get(label)
@@ -90,6 +99,23 @@ class PrivacyFilterScanner:
             if start < 0 or end <= start or end > len(candidate):
                 continue
             original = str(getattr(span, "text", "") or candidate[start:end])
+            if entity_type == "PRIVATE_DATE" and (
+                (start, end) in non_private_dates or NUMBERED_FILENAME_RE.fullmatch(original)
+            ):
+                continue
+            if entity_type == "ADDRESS" and DOCUMENT_MARK_RE.fullmatch(original):
+                continue
+            if entity_type == "ACCOUNT_NUMBER" and re.search(
+                r"(?:银行卡号?|卡号|card(?: number)?)[：:\s]*$", candidate[max(0, start - 24):start], re.I
+            ) and re.fullmatch(r"(?:\d[ -]?){12,18}\d", original):
+                entity_type = "BANK_CARD"
+            # OPF sometimes includes the instruction following a credential in
+            # its SECRET span. Don't trim opaque values or a second identifier.
+            if entity_type == "SECRET" and re.fullmatch(
+                r"[A-Za-z0-9._~+/=-]{8,}，请[\u4e00-\u9fff]+[。！]?", original
+            ):
+                original = original.partition("，")[0]
+                end = start + len(original)
             if not original:
                 continue
             matches.append(
@@ -114,7 +140,7 @@ class PrivacyFilterScanner:
                 probes.append(
                     {
                         "text": f"{prefix}{line}",
-                        "line": line,
+                        "prefix_length": len(prefix),
                         "source_start": start,
                         "allowed_types": allowed_types,
                     }
@@ -152,8 +178,16 @@ class PrivacyFilterScanner:
             )
             if probe is None or match["type"] not in probe["allowed_types"]:
                 continue
-            local_start = self._find_probe_value_offset(probe["line"], match["original"])
-            if local_start is None:
+            # The extra phone prompt can turn a card or even an entire ID
+            # instruction into a phone. Never override the original model
+            # evidence with such a span. Map repeated values by position.
+            if match["type"] == "PHONE_NUMBER" and (
+                not re.fullmatch(r"[+＋()\d \t\u3000－-]+", match["original"])
+                or not 7 <= sum(c.isdigit() for c in match["original"]) <= 15
+            ):
+                continue
+            local_start = match["start"] - probe["combined_start"] - probe["prefix_length"]
+            if local_start < 0:
                 continue
             matches.append(
                 {
@@ -187,19 +221,6 @@ class PrivacyFilterScanner:
             if stripped:
                 yield stripped, cursor + leading_spaces
             cursor += len(raw_line)
-
-    @staticmethod
-    def _find_probe_value_offset(line: str, value: str) -> int | None:
-        if not value:
-            return None
-        index = line.find(value)
-        if index >= 0:
-            return index
-        compact_line = re.sub(r"\s+", "", line)
-        compact_value = re.sub(r"\s+", "", value)
-        if compact_value and compact_value in compact_line:
-            return line.find(value.strip()[0])
-        return None
 
     @staticmethod
     def _deduplicate_matches(matches: list[dict]) -> list[dict]:

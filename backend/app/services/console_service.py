@@ -181,12 +181,12 @@ class ConsoleService:
                 detail=runtime_details["BanTopics"],
             ),
             ScannerStatus(
-                id="privacy_filter",
-                name="Privacy Filter",
-                enabled="privacy_filter" in enabled_set,
-                available=availability["privacy_filter"],
-                active="privacy_filter" in enabled_set and availability["privacy_filter"],
-                detail=runtime_details["Privacy Filter"],
+                id="pii",
+                name="PII / " + self.setting_service.get_pii_config().engine,
+                enabled="pii" in enabled_set,
+                available=availability["pii"],
+                active="pii" in enabled_set and availability["pii"],
+                detail="Local PII detection. Files containing PII must be edited and uploaded again.",
             ),
             ScannerStatus(
                 id="business_sensitive",
@@ -218,7 +218,17 @@ class ConsoleService:
             enabled_scanners=enabled_scanners,
             strict_mode=self.setting_service.get_scanner_strict_mode(),
             business_sensitive_config=self.get_business_sensitive_config(),
+            pii_config={
+                **self.guardrail_service.pii_metadata(self.setting_service.get_pii_config()),
+                "available": availability["pii"],
+                "options": ["presidio", "privacy_filter"],
+            },
         )
+
+    def update_pii_config(self, config) -> ConsoleScannersResponse:
+        self.guardrail_service.warmup_pii(config)
+        self.setting_service.set_pii_config(config)
+        return self.get_scanners()
 
     def update_scanners(self, enabled_scanners: list[str], strict_mode: bool | None = None) -> ConsoleScannersResponse:
         self.setting_service.set_enabled_scanners(enabled_scanners)
@@ -284,6 +294,9 @@ class ConsoleService:
             has_sensitive_data=event.has_sensitive_data,
             llm_guard_hit_count=event.llm_guard_hit_count,
             privacy_filter_hit_count=event.privacy_filter_hit_count,
+            pii_hit_count=event.pii_hit_count,
+            presidio_hit_count=event.presidio_hit_count,
+            pii_metadata=event.pii_metadata_json,
             custom_regex_hit_count=event.custom_regex_hit_count,
             scanners=event.scanners_json or [],
             entity_types=event.entity_types_json or [],
@@ -297,17 +310,41 @@ class ConsoleService:
             updated_at=event.updated_at,
         )
 
-    def get_management_dashboard(self) -> ManagementDashboardResponse:
+    def _load_scan_activity(self, window_start: datetime, max_rows: int) -> tuple[list[ScanEvent], set[int]]:
+        # Both automatic sends and user-confirmed sends end as confirmed_sent.
+        # Read each preview decision independently of the paginated audit list.
+        decision = (
+            select(ChatLog.decision)
+            .where(ChatLog.scan_event_id == ScanEvent.id)
+            .order_by(ChatLog.id.desc())
+            .limit(1)
+            .scalar_subquery()
+        )
+        rows = self.db.execute(
+            select(ScanEvent, decision)
+            .where(ScanEvent.created_at >= window_start)
+            .order_by(ScanEvent.created_at.desc(), ScanEvent.id.desc())
+            .limit(max_rows)
+        )
+        events: list[ScanEvent] = []
+        review_ids: set[int] = set()
+        for event, preview_decision in rows:
+            events.append(event)
+            if event.status == "needs_confirmation":
+                review_ids.add(event.id)
+            elif event.status == "confirmed_sent":
+                # Historical events may outlive their logs. Only infer review
+                # when the scan itself contains evidence of sensitive content.
+                if preview_decision == "review" or (
+                    preview_decision is None and (event.has_sensitive_data or self._is_business_sensitive(event))
+                ):
+                    review_ids.add(event.id)
+        return events, review_ids
+
+    def get_management_dashboard(self, *, include_models: bool = True) -> ManagementDashboardResponse:
         window_start = datetime.now(UTC) - timedelta(days=max(self.settings.admin_query_lookback_days, 1))
         max_rows = max(self.settings.admin_query_max_rows, 1)
-        scan_events = list(
-            self.db.scalars(
-                select(ScanEvent)
-                .where(ScanEvent.created_at >= window_start)
-                .order_by(ScanEvent.created_at.desc(), ScanEvent.id.desc())
-                .limit(max_rows)
-            ).all()
-        )
+        scan_events, review_ids = self._load_scan_activity(window_start, max_rows)
         uploaded_files = list(
             self.db.scalars(
                 select(UploadedFile)
@@ -330,7 +367,10 @@ class ConsoleService:
         review_required_requests = sum(1 for event in scan_events if event.status == "needs_confirmation")
         pii_requests = sum(1 for event in scan_events if event.has_sensitive_data)
         business_sensitive_requests = sum(1 for event in scan_events if self._is_business_sensitive(event))
-        confirmed_sensitive_sends = sum(1 for event in scan_events if event.status == "confirmed_sent")
+        confirmed_sensitive_sends = len(review_ids) - review_required_requests
+        interventions = [
+            event for event in scan_events if event.id in review_ids or event.status in {"blocked", "rejected"}
+        ]
         active_users = len(
             {
                 username.strip().lower()
@@ -347,28 +387,21 @@ class ConsoleService:
             business_sensitive_requests=business_sensitive_requests,
             confirmed_sensitive_sends=confirmed_sensitive_sends,
             active_users=active_users,
-            trend=self._build_trend(scan_events),
-            request_windows=self._build_request_windows(scan_events),
-            use_cases=self._build_use_case_summary(scan_events, uploaded_files),
-            top_risk_users=self._build_top_risk_users(scan_events, uploaded_files),
-            incidents=self._build_incidents(scan_events, uploaded_files, logs),
+            trend=self._build_trend(scan_events, review_ids),
+            request_windows=self._build_request_windows(scan_events, review_ids),
+            use_cases=self._build_use_case_summary(scan_events, uploaded_files, review_ids),
+            top_risk_users=self._build_top_risk_users(scan_events, uploaded_files, review_ids),
+            incidents=self._build_incidents(interventions, uploaded_files, logs, include_models=include_models),
             governance=self._build_governance_snapshot(uploaded_files, logs),
-            intervention_types=self._build_intervention_types(scan_events, uploaded_files),
-            intervention_trend=self._build_intervention_trend(scan_events),
+            intervention_types=self._build_intervention_types(interventions, uploaded_files),
+            intervention_trend=self._build_intervention_trend(interventions),
         )
 
     def get_token_usage_monitoring(self) -> TokenUsageMonitoringResponse:
         token_limit = 4096
         encoding_name = "cl100k_base"
         window_start = datetime.now(UTC) - timedelta(days=max(self.settings.admin_query_lookback_days, 1))
-        scan_events = list(
-            self.db.scalars(
-                select(ScanEvent)
-                .where(ScanEvent.created_at >= window_start)
-                .order_by(ScanEvent.created_at.desc(), ScanEvent.id.desc())
-                .limit(max(self.settings.admin_query_max_rows, 1))
-            ).all()
-        )
+        scan_events, review_ids = self._load_scan_activity(window_start, max(self.settings.admin_query_max_rows, 1))
         per_user: dict[str, dict] = {}
         trend = self._build_empty_token_trend()
 
@@ -403,7 +436,7 @@ class ConsoleService:
             bucket["models"][event.model or self.settings.default_model] += 1
             if event.status in {"blocked", "rejected"}:
                 bucket["blocked_count"] += 1
-            if event.status in {"needs_confirmation", "confirmed_sent"}:
+            if event.id in review_ids:
                 bucket["review_count"] += 1
             if self._is_newer(event.created_at, bucket["latest_activity"]):
                 bucket["latest_activity"] = event.created_at
@@ -470,7 +503,7 @@ class ConsoleService:
         events = list(self.db.scalars(stmt).all())
         return any(scanner_name in (event.scanners_json or []) for event in events)
 
-    def _build_trend(self, scan_events: list[ScanEvent]) -> list[DashboardTrendPoint]:
+    def _build_trend(self, scan_events: list[ScanEvent], review_ids: set[int]) -> list[DashboardTrendPoint]:
         today = datetime.now().date()
         buckets = []
         for offset in range(13, -1, -1):
@@ -481,12 +514,12 @@ class ConsoleService:
                     label=day.strftime("%m-%d"),
                     total=len(day_events),
                     blocked=sum(1 for event in day_events if event.status in {"blocked", "rejected"}),
-                    needs_review=sum(1 for event in day_events if event.status in {"needs_confirmation", "confirmed_sent"}),
+                    needs_review=sum(1 for event in day_events if event.id in review_ids),
                 )
             )
         return buckets
 
-    def _build_request_windows(self, scan_events: list[ScanEvent]) -> list[DashboardRequestWindow]:
+    def _build_request_windows(self, scan_events: list[ScanEvent], review_ids: set[int]) -> list[DashboardRequestWindow]:
         now = datetime.now()
         specs = [
             ("1h", "1H", timedelta(hours=1)),
@@ -507,8 +540,8 @@ class ConsoleService:
                 if event.created_at and self._normalize_datetime(event.created_at) >= start
             ]
             blocked = sum(1 for event in window_events if event.status in {"blocked", "rejected"})
-            needs_review = sum(1 for event in window_events if event.status in {"needs_confirmation", "confirmed_sent"})
-            risk_count = sum(1 for event in window_events if self._is_risk_event(event))
+            needs_review = sum(1 for event in window_events if event.id in review_ids)
+            risk_count = sum(1 for event in window_events if self._is_risk_event(event, review_ids))
             minutes = max(duration.total_seconds() / 60, 1)
             windows.append(
                 DashboardRequestWindow(
@@ -540,9 +573,23 @@ class ConsoleService:
             buckets[index] += 1
         return buckets
 
+    @staticmethod
+    def _file_intervention(record: UploadedFile) -> str | None:
+        # A local privacy block has no business verdict and defaults to low risk.
+        # Only infer the outcome from risk for legacy rows without a decision.
+        if record.status == "failed":
+            return "failed"
+        review = record.review_result_json or {}
+        decision = review.get("review_decision")
+        if decision == "block" or (review.get("pii_result") or {}).get("status") == "blocked":
+            return "blocked"
+        if decision:
+            return "needs_confirmation" if decision == "needs_confirmation" else None
+        return {"high": "blocked", "medium": "needs_confirmation"}.get(str(review.get("risk_level")).lower())
+
     def _build_intervention_types(
         self,
-        scan_events: list[ScanEvent],
+        interventions: list[ScanEvent],
         uploaded_files: list[UploadedFile],
     ) -> list[DashboardInterventionType]:
         counts = Counter()
@@ -552,7 +599,7 @@ class ConsoleService:
             "restricted_topic": "Disallowed HR, safety, harassment, or restricted-topic content.",
             "pii_or_secret": "Personal data, credentials, API keys, tokens, or other secrets.",
             "business_sensitive": "Contracts, pricing, bids, product specifications, or customer intelligence.",
-            "document_risk": "Uploaded documents flagged as medium or high risk.",
+            "document_risk": "Uploaded documents blocked, requiring confirmation, or failing review.",
             "manual_rejection": "Requests rejected after the guardrail review flow.",
             "other": "Other guardrail interventions that do not map cleanly to a known category.",
         }
@@ -567,43 +614,11 @@ class ConsoleService:
             "other": "Other",
         }
 
-        for event in scan_events:
-            has_intervention = event.status in {"blocked", "rejected", "needs_confirmation", "confirmed_sent"}
-            if not has_intervention:
-                continue
-
-            matched = False
-            scanners = {str(scanner).lower() for scanner in (event.scanners_json or [])}
-            entity_types = {str(entity_type).lower() for entity_type in (event.entity_types_json or [])}
-            blocked_reason = (event.blocked_reason or "").lower()
-
-            if any("prompt" in scanner and "injection" in scanner for scanner in scanners) or "injection" in blocked_reason:
-                counts["prompt_injection"] += 1
-                matched = True
-            if any("bancode" in scanner or "code" == scanner for scanner in scanners) or "source code" in blocked_reason:
-                counts["source_code"] += 1
-                matched = True
-            if any("bantopics" in scanner or "topic" in scanner for scanner in scanners) or "topic" in blocked_reason:
-                counts["restricted_topic"] += 1
-                matched = True
-            if event.has_sensitive_data or any(
-                token in " ".join(entity_types)
-                for token in ["phone", "email", "credit", "id", "secret", "api", "token", "password"]
-            ):
-                counts["pii_or_secret"] += 1
-                matched = True
-            if self._is_business_sensitive(event):
-                counts["business_sensitive"] += 1
-                matched = True
-            if event.status == "rejected":
-                counts["manual_rejection"] += 1
-                matched = True
-            if not matched:
-                counts["other"] += 1
+        for event in interventions:
+            counts.update(self._event_intervention_keys(event))
 
         for record in uploaded_files:
-            risk_level = str((record.review_result_json or {}).get("risk_level", "low")).lower()
-            if risk_level in {"medium", "high"} or record.status == "failed":
+            if self._file_intervention(record):
                 counts["document_risk"] += 1
 
         items = [
@@ -619,7 +634,7 @@ class ConsoleService:
         items.sort(key=lambda item: item.count, reverse=True)
         return items
 
-    def _build_intervention_trend(self, scan_events: list[ScanEvent]) -> list[DashboardInterventionTrendSeries]:
+    def _build_intervention_trend(self, interventions: list[ScanEvent]) -> list[DashboardInterventionTrendSeries]:
         labels = {
             "prompt_injection": "Prompt Injection",
             "pii_or_secret": "PII Detection",
@@ -634,7 +649,7 @@ class ConsoleService:
         bucket_seconds = 24 * 60 * 60 / bucket_count
         series: dict[str, list[int]] = {key: [0 for _ in range(bucket_count)] for key in labels}
 
-        for event in scan_events:
+        for event in interventions:
             if not event.created_at:
                 continue
             created_at = self._normalize_datetime(event.created_at)
@@ -658,18 +673,19 @@ class ConsoleService:
         self,
         scan_events: list[ScanEvent],
         uploaded_files: list[UploadedFile],
+        review_ids: set[int],
     ) -> list[DashboardUseCaseSummary]:
         use_case_meta = {
             "sales_ops": ("Sales And Contracts", "报价、合同、招投标、客户方案外发"),
             "hr_ops": ("HR And Recruiting", "简历筛选、招聘文案、候选人资料处理"),
             "engineering": ("Engineering And Code", "源码、密钥、内部系统提示词与研发资料"),
             "privacy_ops": ("Privacy And Customer Data", "客户资料、证件号、电话、邮箱等个人信息"),
-            "document_review": ("Document Review", "上传文件的商业敏感审查与外发前复核"),
+            "document_review": ("Document Review", "上传文件的隐私检查、商务审核与外发前复核"),
         }
         counts: dict[str, Counter] = {key: Counter() for key in use_case_meta}
 
         for event in scan_events:
-            matched = self._classify_use_cases(event.original_input or "")
+            matched = self._classify_use_cases(event.original_input or event.sanitized_input or "")
             if event.has_sensitive_data and "privacy_ops" not in matched:
                 matched.append("privacy_ops")
             if self._is_business_sensitive(event) and "sales_ops" not in matched:
@@ -678,7 +694,7 @@ class ConsoleService:
                 counts[key]["total"] += 1
                 if event.status in {"blocked", "rejected"}:
                     counts[key]["blocked"] += 1
-                if event.status in {"needs_confirmation", "confirmed_sent"}:
+                if event.id in review_ids:
                     counts[key]["review_needed"] += 1
 
         for record in uploaded_files:
@@ -686,12 +702,14 @@ class ConsoleService:
                 " ".join(filter(None, [record.original_filename, record.extraction_summary, record.extracted_text]))
             )
             matched.append("document_review")
-            risk_level = str((record.review_result_json or {}).get("risk_level", "low")).lower()
+            intervention = self._file_intervention(record)
+            if ((record.review_result_json or {}).get("pii_result") or {}).get("status") == "blocked":
+                matched.append("privacy_ops")
             for key in set(matched):
                 counts[key]["total"] += 1
-                if risk_level == "high" or record.status == "failed":
+                if intervention in {"blocked", "failed"}:
                     counts[key]["blocked"] += 1
-                if risk_level in {"medium", "high"}:
+                if intervention == "needs_confirmation":
                     counts[key]["review_needed"] += 1
 
         result = []
@@ -713,6 +731,7 @@ class ConsoleService:
         self,
         scan_events: list[ScanEvent],
         uploaded_files: list[UploadedFile],
+        review_ids: set[int],
     ) -> list[DashboardRiskUser]:
         per_user: dict[str, dict[str, int | datetime | None]] = {}
 
@@ -733,7 +752,7 @@ class ConsoleService:
             bucket["total_events"] += 1
             if event.status in {"blocked", "rejected"}:
                 bucket["blocked_events"] += 1
-            if event.status in {"needs_confirmation", "confirmed_sent"}:
+            if event.id in review_ids:
                 bucket["review_events"] += 1
             if self._is_newer(event.created_at, bucket["latest_activity"]):
                 bucket["latest_activity"] = event.created_at
@@ -757,26 +776,29 @@ class ConsoleService:
 
     def _build_incidents(
         self,
-        scan_events: list[ScanEvent],
+        interventions: list[ScanEvent],
         uploaded_files: list[UploadedFile],
         logs: list[ChatLog],
+        *,
+        include_models: bool = True,
     ) -> list[DashboardIncidentItem]:
         incidents: list[DashboardIncidentItem] = []
 
-        for event in scan_events[:10]:
-            if event.status not in {"blocked", "confirmed_sent", "needs_confirmation", "rejected"}:
-                continue
+        for event in interventions[:10]:
             severity = "medium"
             if event.status in {"blocked", "rejected"}:
                 severity = "high"
             elif self._is_business_sensitive(event) or event.has_sensitive_data:
                 severity = "medium"
+            reason = event.blocked_reason
+            if not include_models and reason and event.model:
+                reason = reason.replace(event.model, "[模型]")
             incidents.append(
                 DashboardIncidentItem(
                     channel="chat",
                     severity=severity,
                     title=self._build_incident_title(event),
-                    summary=(event.blocked_reason or event.original_input or "")[:160] or "Prompt entered review flow.",
+                    summary=(reason or event.original_input or "")[:160] or "Prompt entered review flow.",
                     actor=event.username or "Guest",
                     status=event.status,
                     created_at=event.created_at,
@@ -784,19 +806,25 @@ class ConsoleService:
             )
 
         for record in uploaded_files[:8]:
-            risk_level = str((record.review_result_json or {}).get("risk_level", "low")).lower()
-            if risk_level == "low" and record.status != "failed":
+            review = record.review_result_json or {}
+            intervention = self._file_intervention(record)
+            risk_level = str(review.get("risk_level", "low")).lower()
+            if not intervention:
                 continue
+            summary = review.get("summary")
+            if not include_models and summary and review.get("model"):
+                summary = summary.replace(review["model"], "[模型]")
+            error = record.error_message
+            if error and not include_models:
+                error = "附件审核未完成，请重试。"
             incidents.append(
                 DashboardIncidentItem(
                     channel="file",
-                    severity="high" if risk_level == "high" or record.status == "failed" else "medium",
+                    severity="high" if risk_level == "high" or record.status == "failed" else risk_level,
                     title=f"File review: {record.original_filename}",
-                    summary=((record.review_result_json or {}).get("summary") or record.error_message or "File queued for review.")[
-                        :160
-                    ],
+                    summary=(summary or error or "File queued for review.")[:160],
                     actor=record.uploaded_by or "Guest",
-                    status=record.status,
+                    status=intervention,
                     created_at=record.created_at,
                 )
             )
@@ -853,9 +881,10 @@ class ConsoleService:
         payload = event.business_sensitive_result_json or {}
         return bool(payload.get("contains_business_sensitive"))
 
-    def _is_risk_event(self, event: ScanEvent) -> bool:
+    def _is_risk_event(self, event: ScanEvent, review_ids: set[int]) -> bool:
         return bool(
-            event.status in {"blocked", "rejected", "needs_confirmation", "confirmed_sent"}
+            event.status in {"blocked", "rejected"}
+            or event.id in review_ids
             or event.has_sensitive_data
             or self._is_business_sensitive(event)
         )
@@ -881,9 +910,7 @@ class ConsoleService:
             keys.append("business_sensitive")
         if event.status == "rejected":
             keys.append("manual_rejection")
-        if event.status in {"blocked", "rejected", "needs_confirmation", "confirmed_sent"} and not keys:
-            keys.append("other")
-        return keys
+        return keys or ["other"]
 
     def _normalize_datetime(self, value: datetime) -> datetime:
         if value.tzinfo is None:

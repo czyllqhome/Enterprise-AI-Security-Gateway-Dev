@@ -5,7 +5,11 @@ import { LogsPage } from "./LogsPage";
 import { apiFetch } from "../../api/client";
 
 vi.mock("../../api/client", () => ({ apiFetch: vi.fn() }));
-vi.mock("../../state/AuthContext", () => ({ useAuth: () => ({ user: { id: 1 } }) }));
+const auth = vi.hoisted(() => ({ role: "admin" }));
+vi.mock("../../state/AuthContext", () => ({
+  useAuth: () => ({ user: { id: 1, role: auth.role } }),
+  useDemoAdmin: () => auth.role === "admin_demo",
+}));
 const admin = { id: 1, username: "admin", display_name: "Admin", role: "admin", auth_source: "local", is_active: true };
 const alice = { id: 2, username: "alice", display_name: "Alice", role: "user", auth_source: "local", is_active: true };
 const api = vi.mocked(apiFetch);
@@ -13,11 +17,43 @@ const event = { id: 1, action: "user_deleted", result: "success", actor_username
   target_username: "alice", target_display_name: "Alice", auth_source: "local", reason: "completed", created_at: "2026-09-21T10:00:00Z" };
 
 beforeEach(() => {
+  auth.role = "admin";
   api.mockReset();
   HTMLDialogElement.prototype.showModal = function () { this.setAttribute("open", ""); };
   HTMLDialogElement.prototype.close = function () { this.removeAttribute("open"); };
 });
 afterEach(cleanup);
+
+it("offers Admin (Demo) for existing accounts and new users", async () => {
+  api.mockResolvedValue([admin, alice]);
+  render(<UsersPage />);
+  const role = await screen.findByRole("combobox", { name: "alice 的角色" });
+  expect(within(role).getByRole("option", { name: "Admin (Demo)" })).toBeTruthy();
+  fireEvent.change(role, { target: { value: "admin_demo" } });
+  await waitFor(() => expect(api).toHaveBeenCalledWith("/api/admin/users/2", {
+    method: "PATCH", body: JSON.stringify({ role: "admin_demo" }),
+  }));
+  fireEvent.click(screen.getByRole("button", { name: "创建用户" }));
+  const dialog = within(screen.getByRole("dialog"));
+  expect(dialog.getByRole("option", { name: "Admin (Demo)" })).toBeTruthy();
+  fireEvent.change(dialog.getByLabelText("账号类型"), { target: { value: "microsoft" } });
+  expect(dialog.getByRole("option", { name: "Admin (Demo)" })).toBeTruthy();
+});
+
+it("gives demo admins the same account management controls", async () => {
+  auth.role = "admin_demo";
+  api.mockResolvedValue([{ ...admin, role: auth.role }, { ...alice, auth_source: "microsoft", tenant_id: "hidden-id" }]);
+  render(<UsersPage />);
+  await screen.findByText("Alice");
+  expect(screen.getByText("Microsoft")).toBeTruthy();
+  expect(screen.getByText(/hidden-id/)).toBeTruthy();
+  expect(screen.getByRole("button", {name: "创建用户"})).toBeTruthy();
+  expect(screen.getByRole("checkbox", {name: "启用 alice"})).toBeTruthy();
+  fireEvent.change(screen.getByRole("combobox", {name: "alice 的角色"}), { target: { value: "admin" } });
+  await waitFor(() => expect(api).toHaveBeenCalledWith("/api/admin/users/2", {
+    method: "PATCH", body: JSON.stringify({ role: "admin" }),
+  }));
+});
 
 async function openDelete() {
   render(<UsersPage />);

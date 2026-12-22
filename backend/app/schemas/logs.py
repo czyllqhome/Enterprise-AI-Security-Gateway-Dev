@@ -5,11 +5,14 @@ from pydantic import BaseModel
 
 
 class LogEntryResponse(BaseModel):
+    pii_engine: str | None = None
     id: int
     session_id: int | None
     message_id: int | None
     scan_event_id: int | None
     username: str
+    display_name: str | None = None
+    auth_source: Literal["local", "microsoft"] | None = None
     decision: Literal["allowed", "review", "blocked"]
     sanitized_content: str
     detected_entity_types: list[str] | None

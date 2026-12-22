@@ -10,6 +10,7 @@ from typing import Any, BinaryIO
 from sqlalchemy import select, func
 from sqlalchemy.orm import Session
 
+from ..core.auth import is_admin
 from ..core.config import get_settings
 from ..core.db import SessionLocal
 from ..models.uploaded_file import UploadedFile
@@ -23,12 +24,13 @@ from ..schemas.file_review import (
     UploadedFileResponse,
 )
 from .file_extraction_service import FileExtractionService, UnsupportedFileTypeError
-from .file_review_scanner import FileReviewScanner
+from .file_review_scanner import FileReviewScanner, annotate_procurement_price
 from .file_storage_service import FileStorageService
 from .system_setting_service import SystemSettingService
-from .attachment_integrity import sha256, verify_mime, review_policy_hash
+from .attachment_integrity import sha256, verify_mime, review_policy_hash, current_file_review_policy
 from ..models.attachment import AttachmentIdentity
 from .original_file_review import review_original_document
+from .image_attachment_review import review_image_attachment
 from ..schemas.file_review_runtime import ExtractedDocument, ExtractedSegmentPayload
 from ..models.review_job import ReviewJob
 from ..models.review_checkpoint import ReviewCheckpoint
@@ -105,7 +107,7 @@ class FileReviewService:
 
     def list_files(self, *, current_user: User, limit: int = 100, offset: int = 0) -> UploadedFileListResponse:
         stmt = select(UploadedFile).order_by(UploadedFile.created_at.desc(), UploadedFile.id.desc())
-        if not self._is_admin(current_user):
+        if not is_admin(current_user):
             stmt = stmt.where(UploadedFile.uploaded_by == current_user.username)
         stmt = stmt.offset(offset).limit(limit)
         records = self.db.scalars(stmt).all()
@@ -251,57 +253,43 @@ class FileReviewService:
             settings_service = SystemSettingService(db)
             enabled = settings_service.get_enabled_scanners()
             business_config = settings_service.get_business_sensitive_config()
-            policy = review_policy_hash(enabled, business_config)
+            pii_config = settings_service.get_pii_config()
+            image_config = (settings_service.get_saved_image_recognition_config()
+                            if identity.verified_mime.startswith("image/") else None)
+            policy = review_policy_hash(enabled, business_config, pii_config, image_config)
             original_hash = identity.sha256
             suffix = record.extension
             db.commit()
 
-            extraction_service = FileExtractionService()
-            review_scanner = FileReviewScanner(db)
             from .guardrails.llm_guard_service import get_guardrail_service
             if lease_token:
                 job = require_lease(db, file_id, lease_token)
                 job.phase = "scanning"
                 db.commit()
             checkpoints = ReviewCheckpointStore(SessionLocal, file_id, original_hash, policy, lease_token) if lease_token else None
-            direct_result = None
-            if review_scanner.supports_direct_file_review(record.content_type):
-                evaluate_direct = lambda: review_scanner.review_file(
-                    filename=record.original_filename, mime_type=record.content_type, content=original_bytes,
-                )
-                if checkpoints:
-                    direct_result = checkpoints.run(
-                        "business_file", record.original_filename, original_bytes, evaluate_direct,
-                        lambda value: value.model_dump(mode="json"), FileReviewResult.model_validate,
-                        lambda value: value.review_decision in {"allow", "needs_confirmation", "block"},
+            with tempfile.TemporaryDirectory(prefix="gateway-review-") as directory:
+                review_path = Path(directory) / ("original" + suffix)
+                review_path.write_bytes(original_bytes)
+                if image_config is not None:
+                    extracted, review = review_image_attachment(
+                        review_path, original_bytes, identity.verified_mime, record.original_filename, image_config,
+                        get_guardrail_service(), enabled, pii_config, db, policy, checkpoints,
                     )
                 else:
-                    direct_result = evaluate_direct()
-
-            if direct_result is not None and direct_result.review_decision != "allow":
-                extracted = ExtractedDocument(
-                    summary="Direct multimodal business-sensitive review completed.", plain_text="",
-                    coverage_complete=True,
-                )
-            else:
-                # Review a private byte-identical snapshot so filesystem edits cannot change the scan input.
-                with tempfile.TemporaryDirectory(prefix="gateway-review-") as directory:
-                    review_path = Path(directory) / ("original" + suffix)
-                    review_path.write_bytes(original_bytes)
-                    extracted = extraction_service.extract(review_path)
-                extracted.segments.append(ExtractedSegmentPayload(location="Original filename", text=record.original_filename))
-            review = review_original_document(extracted, review_scanner, get_guardrail_service(), enabled, db,
-                                              checkpoints=checkpoints, business_result=direct_result)
+                    extracted = FileExtractionService().extract(review_path)
+                    extracted.segments.append(ExtractedSegmentPayload("Original filename", record.original_filename))
+                    review = review_original_document(
+                        extracted, None, get_guardrail_service(), enabled, db,
+                        checkpoints=checkpoints, pii_config=pii_config,
+                        business_review=lambda: self._review_business(db, record, original_bytes, extracted, checkpoints),
+                    )
             if lease_token:
                 require_lease(db, file_id, lease_token)
             db.refresh(record)
             db.refresh(identity)
             if (sha256(Path(record.storage_path).read_bytes()) != original_hash
                     or identity.sha256 != original_hash
-                    or review_policy_hash(
-                        SystemSettingService(db).get_enabled_scanners(),
-                        SystemSettingService(db).get_business_sensitive_config(),
-                    ) != policy):
+                    or current_file_review_policy(settings_service, identity.verified_mime) != policy):
                 raise ValueError("Original file or review policy changed during review.")
             identity.reviewed_sha256 = original_hash
             identity.review_policy = policy
@@ -342,11 +330,33 @@ class FileReviewService:
             db.commit()
             db.close()
 
+    @staticmethod
+    def _review_business(db, record, original_bytes, extracted, checkpoints):
+        scanner = FileReviewScanner(db)
+        if checkpoints:
+            scanner.checkpoint_store = checkpoints
+        if not scanner.supports_direct_file_review(record.content_type):
+            return scanner.review(extracted)
+
+        def evaluate():
+            return scanner.review_file(filename=record.original_filename, mime_type=record.content_type,
+                                       content=original_bytes)
+
+        review = checkpoints.run(
+            "business_file", record.original_filename, original_bytes, evaluate,
+            lambda value: value.model_dump(mode="json"), FileReviewResult.model_validate,
+            lambda value: value.review_decision in {"allow", "needs_confirmation", "block"},
+        ) if checkpoints else evaluate()
+        return annotate_procurement_price(review, extracted)
+
     def retry_review(self, file_id: int, *, current_user: User):
         job = self.db.scalar(select(ReviewJob).where(ReviewJob.file_id == file_id).with_for_update())
         record = self.db.scalar(select(UploadedFile).where(UploadedFile.id == file_id).with_for_update())
         if record is None or not self._can_access_file(record, current_user):
             raise UploadedFileNotFoundError("File was not found.")
+        previous = self._load_json_payload(record.review_result_json) or {}
+        if (previous.get("pii_result") or {}).get("status") == "blocked":
+            raise FileReviewValidationError("文件含有个人身份信息，请修改文件后重新上传；不能直接重新审核并放行原件。")
         identity = self.db.get(AttachmentIdentity, file_id)
         if identity is None:
             raise FileReviewValidationError("Please upload this legacy file again.")
@@ -379,8 +389,9 @@ class FileReviewService:
         checkpoint_counts = dict(self.db.execute(select(ReviewCheckpoint.state, func.count()).where(
             ReviewCheckpoint.file_id == file_id).group_by(ReviewCheckpoint.state)).all())
         return {"id": file_id, "status": record.status, "phase": job.phase if job else record.status,
-                "review_decision": identity.decision if identity and identity.review_policy == review_policy_hash(
-                    self.setting_service.get_enabled_scanners(), self.setting_service.get_business_sensitive_config()) else "unknown",
+                "review_decision": identity.decision if identity and identity.review_policy == current_file_review_policy(
+                    self.setting_service, identity.verified_mime) else "unknown",
+                "pii_result": review.get("pii_result", {}),
                 "total_chunks": review.get("total_chunks", 0), "reviewed_chunks": review.get("reviewed_chunks", 0),
                 "total_visual_units": review.get("total_visual_units", 0),
                 "reviewed_visual_units": review.get("reviewed_visual_units", 0),
@@ -398,8 +409,7 @@ class FileReviewService:
         identity = self.db.get(AttachmentIdentity, record.id)
         if review is not None and review.review_decision != "block" and (
             identity is None or identity.decision != review.review_decision or identity.reviewed_sha256 != identity.sha256
-            or identity.review_policy != review_policy_hash(
-                self.setting_service.get_enabled_scanners(), self.setting_service.get_business_sensitive_config())
+            or identity.review_policy != current_file_review_policy(self.setting_service, identity.verified_mime)
         ):
             review.review_decision = "unknown"
             review.summary = "Original-file safety and privacy review is not complete. " + review.summary
@@ -454,12 +464,9 @@ class FileReviewService:
 
     def _can_access_file(self, record: UploadedFile, current_user: User) -> bool:
         identity = self.db.get(AttachmentIdentity, record.id)
-        return self._is_admin(current_user) or (
+        return is_admin(current_user) or (
             identity.owner_user_id == current_user.id if identity else record.uploaded_by == current_user.username
         )
-
-    def _is_admin(self, current_user: User) -> bool:
-        return current_user.role == "admin"
 
     def _normalize_extracted_segments(self, payload: Any) -> list[dict]:
         raw_segments = self._load_json_payload(payload)

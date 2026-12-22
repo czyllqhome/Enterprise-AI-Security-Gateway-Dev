@@ -10,7 +10,7 @@ def _normalize_entity_type(value: str) -> str:
     return normalized or "SENSITIVE_VALUE"
 
 
-def normalize_entities(entities: list[dict]) -> list[GuardrailEntity]:
+def normalize_entities(entities: list[dict], reserved: set[str] | None = None) -> list[GuardrailEntity]:
     grouped: dict[tuple[int, int, str, str], dict] = {}
     counters: dict[str, int] = {}
 
@@ -26,6 +26,7 @@ def normalize_entities(entities: list[dict]) -> list[GuardrailEntity]:
                 "end": entity["end"],
                 "source": entity["source"],
                 "sources": [],
+                "score": entity.get("score"),
             },
         )
         for source in [*entity.get("sources", []), entity.get("source")]:
@@ -35,7 +36,10 @@ def normalize_entities(entities: list[dict]) -> list[GuardrailEntity]:
     normalized: list[GuardrailEntity] = []
     for entity in sorted(grouped.values(), key=lambda item: (item["start"], item["end"])):
         entity_type = _normalize_entity_type(entity["type"])
-        counters[entity_type] = counters.get(entity_type, 0) + 1
+        index = counters.get(entity_type, 0) + 1
+        while reserved and f"[REDACTED_{entity_type}_{index}]" in reserved:
+            index += 1
+        counters[entity_type] = index
         sources = sorted(
             entity["sources"],
             key=lambda source: (
@@ -53,6 +57,7 @@ def normalize_entities(entities: list[dict]) -> list[GuardrailEntity]:
                 end=entity["end"],
                 source=sources[0],
                 sources=sources,
+                score=entity.get("score"),
             )
         )
 

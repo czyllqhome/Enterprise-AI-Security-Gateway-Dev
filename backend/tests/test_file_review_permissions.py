@@ -95,6 +95,7 @@ def create_completed_uploaded_file(
     record.extracted_segments_json = [{"location": "Image", "text": text, "source_kind": "image_ocr"}]
     record.review_result_json = review_result or {
         "review_decision": "allow",
+        "pii_result": {"status": "passed"},
         "contains_business_sensitive": False,
         "risk_level": "low",
         "summary": "Attachment is allowed.",
@@ -251,6 +252,21 @@ def pdf_bytes():
     with fitz.open() as document:
         document.new_page().insert_text((40, 40), "Public document")
         return document.tobytes()
+
+
+def test_pii_blocked_file_cannot_be_retried(client, db_session):
+    create_user(db_session, "alice")
+    record = create_completed_uploaded_file(
+        db_session, uploaded_by="alice", filename="pii.pdf", text="private",
+        review_result={"review_decision": "block", "pii_result": {"status": "blocked"}},
+    )
+    response = client.post(
+        f"/api/file-review/files/{record.id}/retry", headers=auth_headers("alice"),
+    )
+    assert response.status_code == 400
+    assert "重新上传" in response.json()["detail"]
+    db_session.refresh(record)
+    assert record.status == "completed"
 
 
 def test_status_and_retry_require_file_permission(client, db_session):

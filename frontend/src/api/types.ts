@@ -5,7 +5,7 @@ export type User = {
   id: number;
   username: string;
   display_name: string;
-  role: "admin" | "user";
+  role: "admin" | "admin_demo" | "user";
   is_active: boolean;
   created_at: string;
   updated_at: string;
@@ -21,6 +21,7 @@ export type Provider = {
   base_url: string;
   default_model: string;
   models: string[];
+  attachment_mime_types_by_model: Record<string, string[]>;
   updated_at: string | null;
 };
 
@@ -42,6 +43,7 @@ export type ChatSession = {
   created_by: string;
   provider: string;
   model: string;
+  attachment_mime_types: string[];
   created_at: string;
   updated_at: string;
 };
@@ -88,6 +90,9 @@ export type ChatPreview = {
   detected_entities: GuardrailEntity[];
   has_sensitive_data: boolean;
   privacy_filter_hit_count: number;
+  pii_hit_count?: number;
+  presidio_hit_count?: number;
+  pii_engine?: string | null;
   custom_regex_hit_count: number;
   scanners: string[];
   enabled_scanners: string[];
@@ -98,6 +103,24 @@ export type ChatPreview = {
   proof_expires_at: string | null;
   degraded_scanners: string[];
   scan_duration_ms: number;
+};
+
+export const imageFilterCategories = ["BUSINESS", "HATE", "INSULTS", "SEXUAL", "VIOLENCE", "MISCONDUCT", "PROMPT_ATTACK"] as const;
+export type ImageFilterCategory = typeof imageFilterCategories[number];
+export type ImageFilterStrength = "none" | "low" | "medium" | "high";
+export type ImageRecognitionConfig = {
+  mode: "ocr" | "multimodal" | "both";
+  provider: "ollama" | "openai" | "qwen" | "openrouter";
+  model: string;
+  thresholds: Record<ImageFilterCategory, ImageFilterStrength>;
+};
+export type ImageRecognitionSettings = {
+  configured: boolean;
+  config: ImageRecognitionConfig;
+  providers: Array<{ provider: ImageRecognitionConfig["provider"]; models: string[] }>;
+};
+export type ImageRecognitionResult = Pick<ImageRecognitionConfig, "mode" | "provider" | "model"> & {
+  findings: Array<{ type: ImageFilterCategory; confidence: Uppercase<ImageFilterStrength>; blocked: boolean }>;
 };
 
 export type UploadedFile = {
@@ -115,6 +138,8 @@ export type UploadedFile = {
   extracted_text: string | null;
   extracted_segments: ExtractedSegment[];
   review_result: {
+    pii_result?: FilePiiResult;
+    image_recognition?: ImageRecognitionResult | null;
     review_decision: "allow" | "needs_confirmation" | "block" | "unknown";
     total_chunks: number;
     reviewed_chunks: number;
@@ -189,13 +214,33 @@ export type BusinessSensitiveScannerConfig = {
 };
 
 export type ConsoleScannersResponse = {
+  pii_config?: PiiConfig | null;
   scanners: Scanner[];
   enabled_scanners: string[];
   strict_mode: boolean;
   business_sensitive_config?: BusinessSensitiveScannerConfig | null;
 };
 
+export type PiiConfig = {
+  engine: "presidio" | "privacy_filter";
+  threshold: number;
+  models: Record<string, string>;
+  available: boolean;
+  config_fingerprint?: string;
+};
+
+export type FilePiiResult = {
+  status: "passed" | "blocked" | "incomplete";
+  engine: string;
+  hit_count: number;
+  findings: Array<{ type: string; masked: string; location: string; start: number; end: number; source: string }>;
+  failed_locations: string[];
+};
+
 export type LogEntry = {
+  pii_engine?: string | null;
+  display_name?: string | null;
+  auth_source?: "local" | "microsoft" | null;
   id: number;
   session_id: number | null;
   message_id: number | null;

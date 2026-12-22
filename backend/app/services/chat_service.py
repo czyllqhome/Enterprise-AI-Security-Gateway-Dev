@@ -1,5 +1,6 @@
 from datetime import UTC, datetime, timedelta, timezone
 import json
+import re
 from typing import Any
 from uuid import uuid4
 
@@ -11,6 +12,7 @@ from ..models.uploaded_file import UploadedFile
 from ..models.user import User
 from ..models.provider_credential import ProviderCredential
 from ..models.attachment import ChatSendSnapshot, MessageAttachment
+from ..core.auth import is_admin
 from ..core.config import get_settings
 from ..core.scan_proof import ScanProofError, canonical_json_digest, create_scan_proof, decode_scan_proof
 from ..schemas.guardrail import GuardrailEntity
@@ -87,19 +89,28 @@ class ChatService:
             detected_types.append("BUSINESS_SENSITIVE_ATTACHMENT")
         return list(dict.fromkeys(detected_types))
 
-    def preview_message(self, payload: ChatPreviewRequest, username: str) -> ChatPreviewResponse:
+    def preview_message(
+        self, payload: ChatPreviewRequest, username: str, *, hide_engine_details: bool = False,
+    ) -> ChatPreviewResponse:
         session = self.session_service.get_session(payload.session_id, username=username)
         session_id, session_provider, session_model = session.id, session.provider, session.model
         enabled_scanners = self.setting_service.get_enabled_scanners()
         strict_mode = self.setting_service.get_scanner_strict_mode()
+        pii_config = self.setting_service.get_pii_config()
         message = payload.message.strip()
         if not message:
             raise GuardrailViolationError("A user prompt is required.")
         attachments = self._read_attachments(payload.attachment_file_id, username, reviewable=True)
         attachment_bindings = self._attachment_bindings(payload.attachment_file_id, username)
         attachment_finding = self._attachment_business_finding(payload.attachment_file_id, username)
-        llm_messages = self._build_llm_messages(session.id, username)
+        llm_messages, history_entities = self._build_llm_context(session.id, username)
         llm_messages.append({"role": "user", "content": message, **({"attachments": attachments} if attachments else {})})
+        # Reserve references in the active context, including assistant turns
+        # whose original user message may already be outside the token budget.
+        reserved = {entity["replacement"] for entity in history_entities}
+        for item in llm_messages:
+            if item["role"] != "system":
+                reserved.update(re.findall(r"\[REDACTED_[A-Z0-9_]+_\d+\]", item["content"]))
         get_llm_client(session.provider, db=self.db).validate_attachments(llm_messages, session.model)
         business_runtime = None
         business_runtime_unavailable = False
@@ -110,6 +121,7 @@ class ChatService:
                 business_runtime_unavailable = True
         scanner_config_hash = self.guardrail_service.get_config_fingerprint(
             enabled_scanners,
+            pii_config=pii_config,
             business_runtime=business_runtime,
             business_runtime_unavailable=business_runtime_unavailable,
             strict_mode=strict_mode,
@@ -117,6 +129,8 @@ class ChatService:
         self.db.commit()
         scan = self.guardrail_service.scan_text(
             message,
+            reserved_placeholders=reserved,
+            pii_config=pii_config,
             enabled_scanners=enabled_scanners,
             business_runtime=business_runtime,
             business_runtime_unavailable=business_runtime_unavailable,
@@ -160,10 +174,17 @@ class ChatService:
                 attachment_requires_confirmation=attachment_requires_confirmation,
             ),
         )
+        # Keep the audit event intact. Confirmations must use exactly the entity
+        # mapping sent to the client, including its displayed source labels.
+        preview_entities = scan.entities
+        if hide_engine_details:
+            preview_entities = [
+                entity.model_copy(update={"source": "pii", "sources": []}) for entity in scan.entities
+            ]
         input_digest = self._scan_payload_digest(
             original_message=scan.original_text,
             sanitized_message=scan.sanitized_text,
-            detected_entities=scan.entities,
+            detected_entities=preview_entities,
             attachment_file_id=payload.attachment_file_id,
             enabled_scanners=scan.enabled_scanners,
             attachment_bindings=attachment_bindings,
@@ -200,11 +221,14 @@ class ChatService:
             blocked_reason=scan.blocked_reason,
             original_message=scan.original_text,
             sanitized_message=scan.sanitized_text,
-            detected_entities=scan.entities,
+            detected_entities=preview_entities,
             has_sensitive_data=scan.has_sensitive_data,
             llm_guard_hit_count=scan.llm_guard_hit_count,
             secrets_hit_count=scan.secrets_hit_count,
             privacy_filter_hit_count=scan.privacy_filter_hit_count,
+            pii_hit_count=scan.pii_hit_count,
+            presidio_hit_count=scan.presidio_hit_count,
+            pii_engine=scan.pii_engine,
             custom_regex_hit_count=scan.custom_regex_hit_count,
             scanners=scan.scanners,
             enabled_scanners=scan.enabled_scanners,
@@ -301,6 +325,10 @@ class ChatService:
         )
         sanitized_message = event.sanitized_input
         llm_messages, session_entities = self._build_llm_context(session.id, username)
+        if {e["replacement"] for e in session_entities}.intersection(
+            e.replacement for e in payload.detected_entities
+        ):
+            raise ScanConfirmationError("A placeholder is already in use. Please preview the message again.")
         llm_messages.append({
             "role": "user",
             "content": sanitized_message,
@@ -530,6 +558,7 @@ class ChatService:
         data = {
             "settings": get_settings().model_dump(mode="json"),
             "scanners": self.setting_service.get_enabled_scanners(),
+            "pii": self.setting_service.get_pii_config().model_dump(),
             "history": [(m.id, m.used_content) for m in history],
             "endpoints": [(p.provider, p.base_url, p.api_key, p.updated_at)
                           for p in self.db.scalars(select(ProviderCredential).order_by(ProviderCredential.id))],
@@ -539,7 +568,7 @@ class ChatService:
     def _get_accessible_attachment(self, file_id: int, *, username: str) -> UploadedFile:
         user = self.db.scalar(select(User).where(User.username == username))
         record = self.db.scalar(select(UploadedFile).where(UploadedFile.id == file_id))
-        if record is None or (record.uploaded_by != username and (user is None or user.role != "admin")):
+        if record is None or (record.uploaded_by != username and (user is None or not is_admin(user))):
             raise GuardrailViolationError(f"Attachment {file_id} was not found.")
         return record
 
@@ -550,10 +579,6 @@ class ChatService:
             return json.loads(payload)
         except json.JSONDecodeError:
             return None
-
-    def _build_llm_messages(self, session_id: int, username: str) -> list[dict]:
-        messages, _ = self._build_llm_context(session_id, username)
-        return messages
 
     def _build_llm_context(self, session_id: int, username: str | None = None) -> tuple[list[dict], list[dict]]:
         settings = getattr(self, "settings", get_settings())

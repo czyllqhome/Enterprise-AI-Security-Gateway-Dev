@@ -1,29 +1,46 @@
 import { useEffect, useMemo, useState } from "react";
+import { RefreshCw, Search } from "lucide-react";
 import { apiFetch } from "../../api/client";
 import type { LogEntry } from "../../api/types";
 import { formatDateTime } from "../../utils/format";
 import { UserManagementLogs } from "./UserManagementLogs";
-import { PageTitle } from "./DashboardPage";
+import { PageTitle } from "../../components/PageTitle";
+import { useDemoAdmin } from "../../state/AuthContext";
+import { piiPlatforms } from "./rulePlatforms";
+
+function loginMethodLabel(authSource: LogEntry["auth_source"]) {
+  if (authSource === "local") return "账密登录";
+  if (authSource === "microsoft") return "Microsoft SSO";
+  return "登录方式未知";
+}
 
 export function LogsPage() {
+  const demo = useDemoAdmin();
   const [tab, setTab] = useState<"prompt" | "users">("prompt");
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [keywordFilter, setKeywordFilter] = useState("");
   const [decisionFilter, setDecisionFilter] = useState<"" | LogEntry["decision"]>("");
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [refresh, setRefresh] = useState(0);
 
   useEffect(() => {
     if (tab !== "prompt") return;
     let active = true;
+    setLoading(true);
+    setError("");
     const query = decisionFilter ? `?decision=${decisionFilter}` : "";
     apiFetch<LogEntry[]>(`/api/logs${query}`).then((items) => {
       if (active) {
         setLogs(items);
       }
-    });
+    }).catch((exc) => {
+      if (active) setError(!demo && exc instanceof Error ? exc.message : "日志加载失败。");
+    }).finally(() => { if (active) setLoading(false); });
     return () => {
       active = false;
     };
-  }, [decisionFilter, tab]);
+  }, [decisionFilter, tab, refresh, demo]);
 
   const visibleLogs = useMemo(() => {
     const keyword = keywordFilter.trim().toLowerCase();
@@ -32,6 +49,8 @@ export function LogsPage() {
     }
     return logs.filter((log) => (
       log.username.toLowerCase().includes(keyword) ||
+      (log.display_name || "").toLowerCase().includes(keyword) ||
+      loginMethodLabel(log.auth_source).toLowerCase().includes(keyword) ||
       log.sanitized_content.toLowerCase().includes(keyword) ||
       (log.detected_entity_types || []).join(" ").toLowerCase().includes(keyword)
     ));
@@ -45,19 +64,23 @@ export function LogsPage() {
 
   return (
     <>
-      <PageTitle title="Logs" subtitle="查看 Prompt 安全日志与用户管理操作记录" />
-      <div className="user-actions log-tabs" aria-label="日志类别">
-        <button className={tab === "prompt" ? "primary-btn" : "secondary-btn"} aria-pressed={tab === "prompt"} onClick={() => setTab("prompt")}>Prompt 日志</button>
-        <button className={tab === "users" ? "primary-btn" : "secondary-btn"} aria-pressed={tab === "users"} onClick={() => setTab("users")}>用户管理日志</button>
+      <PageTitle title="审计日志" subtitle="查看对话安全检查结果与用户管理操作记录" />
+      <div className="log-tabs" role="group" aria-label="日志类别">
+        <button aria-pressed={tab === "prompt"} onClick={() => setTab("prompt")}>Prompt 日志</button>
+        <button aria-pressed={tab === "users"} onClick={() => setTab("users")}>用户管理日志</button>
       </div>
-      {tab === "users" ? <UserManagementLogs /> : <section className="panel">
+      {tab === "users" ? <UserManagementLogs /> : <section className="panel admin-data-panel" aria-label="Prompt 日志">
         <div className="log-toolbar">
-          <input
-            className="search-input"
-            placeholder="按用户、脱敏内容或实体类型过滤"
-            value={keywordFilter}
-            onChange={(event) => setKeywordFilter(event.target.value)}
-          />
+          <label className="audit-search">
+            <Search size={16} aria-hidden="true" />
+            <input
+              type="search"
+              aria-label="搜索 Prompt 日志"
+              placeholder="按用户、脱敏内容或实体类型过滤"
+              value={keywordFilter}
+              onChange={(event) => setKeywordFilter(event.target.value)}
+            />
+          </label>
           <select
             aria-label="按处理结果筛选"
             value={decisionFilter}
@@ -68,26 +91,35 @@ export function LogsPage() {
             <option value="review">需审查</option>
             <option value="blocked">已拦截</option>
           </select>
+          <button className="secondary-btn" onClick={() => setRefresh((value) => value + 1)} disabled={loading}>
+            <RefreshCw size={15} /> 刷新
+          </button>
         </div>
-        <div className="table-like">
-          <div className="table-row log-row log-header" aria-hidden="true">
-            <span>用户</span>
-            <span>Prompt</span>
-            <span>处理结果</span>
-            <span>命中类型</span>
-            <span>时间</span>
+        {loading ? <p role="status" className="empty-copy">正在加载日志…</p> : error ? <p role="alert" className="empty-copy">{error}</p> : <>
+          <div className="audit-table-scroll">
+            <table className="audit-table prompt-table">
+              <thead><tr><th>用户</th><th>对话内容（脱敏）</th><th>处理结果</th><th>命中类型</th><th>时间</th></tr></thead>
+              <tbody>{visibleLogs.map((log) => (
+                <tr className="log-row" key={log.id}>
+                  <td className="log-user" title={log.username}>
+                    <strong>{log.display_name?.trim() || log.username}</strong>
+                    <small className="log-auth-source">{loginMethodLabel(log.auth_source)}</small>
+                  </td>
+                  <td><div className="prompt-content">{log.sanitized_content}</div></td>
+                  <td><span className={`audit-result ${log.decision}`}>{decisionLabels[log.decision]}</span></td>
+                  <td>
+                    {(log.detected_entity_types || []).join("、") || "—"}
+                    {log.pii_engine && <small>{demo
+                      ? (log.pii_engine === "presidio" || log.pii_engine === "privacy_filter" ? piiPlatforms[log.pii_engine] : "PII")
+                      : log.pii_engine}</small>}
+                  </td>
+                  <td>{formatDateTime(log.created_at)}</td>
+                </tr>
+              ))}</tbody>
+            </table>
           </div>
-          {visibleLogs.map((log) => (
-            <div className="table-row log-row" key={log.id}>
-              <span>{log.username}</span>
-              <span>{log.sanitized_content}</span>
-              <span className={`log-decision log-decision-${log.decision}`}>{decisionLabels[log.decision]}</span>
-              <span>{(log.detected_entity_types || []).join(", ") || "-"}</span>
-              <span>{formatDateTime(log.created_at)}</span>
-            </div>
-          ))}
-          {visibleLogs.length === 0 ? <p className="empty-copy">没有符合当前筛选条件的日志。</p> : null}
-        </div>
+          {!visibleLogs.length && <p className="empty-copy">没有符合当前筛选条件的日志。</p>}
+        </>}
       </section>}
     </>
   );

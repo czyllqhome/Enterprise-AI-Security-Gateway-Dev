@@ -133,6 +133,7 @@ def test_medium_attachment_requires_bound_confirmation(chat):
     chat.identity.decision = "needs_confirmation"
     chat.record.review_result_json = {
         "review_decision": "needs_confirmation",
+        "pii_result": {"status": "passed"},
         "contains_business_sensitive": True,
         "risk_level": "medium",
         "summary": "附件包含未公开报价。",

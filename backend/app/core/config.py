@@ -42,6 +42,7 @@ class Settings(BaseSettings):
     require_scan_proof: bool = Field(default=True, alias="REQUIRE_SCAN_PROOF")
     scanner_strict_mode: bool = Field(default=True, alias="SCANNER_STRICT_MODE")
     scanner_total_deadline_ms: int = Field(default=15000, alias="SCANNER_TOTAL_DEADLINE_MS")
+    pii_file_max_chunks: int = Field(default=512, ge=1, le=10000, alias="PII_FILE_MAX_CHUNKS")
     scanner_executor_workers: int = Field(default=8, alias="SCANNER_EXECUTOR_WORKERS")
     default_provider: str = Field(default="openai", alias="DEFAULT_PROVIDER")
     default_model: str = Field(default="gpt-4.1-mini", alias="DEFAULT_MODEL")

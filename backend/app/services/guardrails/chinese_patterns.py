@@ -1,14 +1,19 @@
 import re
 
 
+# Keep one code point per character: offsets must refer to the unmodified prompt.
+REGEX_TRANSLATION = str.maketrans("０１２３４５６７８９＋－：＝", "0123456789+-:=")
+TOKEN_VALUE = r"(?P<value>[A-Za-z0-9._~+/=-]{7,}[A-Za-z0-9_~+/=-])"
+
+
 CHINESE_PII_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     (
         "EMAIL_ADDRESS",
-        re.compile(r"(?<![A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}(?![A-Za-z0-9._%+\-])"),
+        re.compile(r"(?<![A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}(?![A-Za-z0-9_%+\-]|\.[A-Za-z0-9])"),
     ),
-    ("CN_MOBILE_NUMBER", re.compile(r"(?<!\d)(?:\+?86[-\s]?)?1[3-9]\d{9}(?!\d)")),
+    ("CN_MOBILE_NUMBER", re.compile(r"(?<!\d)(?:\+?86[- \u00a0\u3000]?)?1[3-9]\d[- \u00a0\u3000]?\d{4}[- \u00a0\u3000]?\d{4}(?!\d)")),
     ("CHINESE_ID", re.compile(r"(?<![0-9Xx])\d{17}[0-9Xx](?![0-9Xx])")),
-    ("BANK_CARD", re.compile(r"(?<!\d)(?:\d[ -]?){13,19}(?!\d)")),
+    ("BANK_CARD", re.compile(r"(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)")),
     (
         "PERSON",
         re.compile(r"(?:紧急联系人|联系人|姓名|员工姓名)\s*[：:]\s*(?P<value>[\u4e00-\u9fff]{1,4}(?:某|先生|女士)?)"),
@@ -25,7 +30,6 @@ CHINESE_PII_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
 
 
 CREDENTIAL_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
-    ("PASSWORD", re.compile(r"(?i)\b(?:password|passwd|pwd)\s*[:=]\s*(?P<value>[^\s,;]+)")),
     (
         "PASSWORD",
         re.compile(
@@ -42,19 +46,19 @@ CREDENTIAL_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ),
     (
         "API_KEY",
-        re.compile(r"(?i)\b(?:api[_-]?key|access[_-]?key|secret[_-]?key)\s*[:=]\s*(?P<value>[A-Za-z0-9_\-]{8,})"),
+        re.compile(r"(?i)\b(?:api[_-]?key|access[_-]?key|secret[_-]?key)\s*[:=]\s*" + TOKEN_VALUE),
     ),
     (
         "API_KEY",
         re.compile(
             r"(?i)\b(?:api[_\s-]?key|api[_\s-]?secret|service[_\s-]?key|service[_\s-]?secret)"
-            r"\b(?:\s+\w+){0,4}\s*(?:is|are|was|equals?|[:=])\s*(?P<value>[A-Za-z0-9_\-]{8,})"
+            r"\b(?:\s+\w+){0,4}\s*(?:is|are|was|equals?|[:=])\s*" + TOKEN_VALUE
         ),
     ),
     (
         "API_KEY",
         re.compile(
-            r"(?:api\s*密钥|接口密钥|访问密钥|服务密钥|密钥)\s*(?:是|为|[:=])\s*(?P<value>[A-Za-z0-9_\-]{8,})",
+            r"(?:api\s*密钥|接口密钥|访问密钥|服务密钥|密钥)\s*(?:是|为|[:=])\s*" + TOKEN_VALUE,
             re.IGNORECASE,
         ),
     ),
@@ -62,20 +66,20 @@ CREDENTIAL_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
         "CLIENT_SECRET",
         re.compile(
             r"(?i)\b(?:client[_-]?secret|app[_-]?secret|consumer[_-]?secret|client[_-]?key)"
-            r"\s*(?:is|are|was|[:=])\s*(?P<value>[A-Za-z0-9_\-]{8,})"
+            r"\s*(?:is|are|was|[:=])\s*" + TOKEN_VALUE
         ),
     ),
     (
         "ACCESS_TOKEN",
         re.compile(
             r"(?i)\b(?:access[_\s-]?token|bearer[_\s-]?token|refresh[_\s-]?token|auth[_\s-]?token|session[_\s-]?token)"
-            r"\s*(?:is|are|was|[:=])\s*(?P<value>[A-Za-z0-9_\-]{12,})"
+            r"\s*(?:is|are|was|[:=])\s*" + TOKEN_VALUE
         ),
     ),
     (
         "ACCESS_TOKEN",
         re.compile(
-            r"(?:访问令牌|刷新令牌|认证令牌|授权令牌|会话令牌|token)\s*(?:是|为|[:=])\s*(?P<value>[A-Za-z0-9_\-]{8,})",
+            r"(?:访问令牌|刷新令牌|认证令牌|授权令牌|会话令牌|token)\s*(?:是|为|[:=])\s*" + TOKEN_VALUE,
             re.IGNORECASE,
         ),
     ),
