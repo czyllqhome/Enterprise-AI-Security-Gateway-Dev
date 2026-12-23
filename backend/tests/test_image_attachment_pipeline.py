@@ -14,7 +14,7 @@ from app.schemas.guardrail import GuardrailScanResult
 from app.schemas.image_recognition import IMAGE_CATEGORIES, ImageRecognitionConfig
 from app.schemas.rule_policy import RulePolicySettings
 from app.services.attachment_access_service import AttachmentAccessError, AttachmentAccessService
-from app.services.file_ocr_service import FileOCRService
+from app.services.file_ocr_service import FileOCRService, warmup_ocr
 from app.services.file_review_service import FileReviewService, UploadedFilePayload
 from app.services.image_attachment_review import review_image_attachment
 from app.services.image_recognition import ImageObservation, ImageRecognitionService, OcrObservation
@@ -113,6 +113,25 @@ def test_no_saved_image_settings_uses_original_review(review_file, ocr, legacy, 
     ocr.assert_called_once()
     legacy.review.assert_called_once()
     recognize.assert_not_called()
+
+
+def test_warmup_legacy_ocr_and_visual_preflight_share_the_same_ocr_thread(service, review_file, ocr):
+    calls = []
+
+    def read(path, *, verify_empty=False):
+        assert path.is_file()
+        calls.append((get_ident(), verify_empty))
+        return "Public OCR text"
+
+    ocr.side_effect = read
+    warmup_ocr()
+    review_file()
+    for mode in ("ocr", "both", "multimodal"):
+        configure(service, mode, provider="qwen")
+        assert review_file().review_result.review_decision == "allow"
+    assert [verify for _, verify in calls] == [False, False, False, True, True]
+    assert len({thread for thread, _ in calls}) == 1
+    assert calls[0][0] != get_ident()
 
 
 @pytest.mark.parametrize(("mode", "read_ocr", "send_pixels", "send_text"), [

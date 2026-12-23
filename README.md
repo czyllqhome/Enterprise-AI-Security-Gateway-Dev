@@ -380,7 +380,14 @@ npm run build
 - 自定义平台支持兼容 OpenAI Chat Completions 的第三方或企业本地接口。填写基础地址和模型标识，选择默认模型。第三方平台需要密钥，企业本地接口可以免密。跨主机发送密钥需要 HTTPS。修改地址后需要重新填写原有密钥。删除前请先解除会话和规则的引用。内置平台保留，支持重置其配置。
 - 管理日志和用户列表每页 20 条。支持按 Microsoft SSO 或账号密码筛选。检索条件在数据库分页前生效。
 - 在 CPU 上批量审核 Office 时，Qwen3Guard 预先计算公开安全模板中固定部分的注意力键和值。每个批次逐行核对模板标记、填充和位置，使用独立的临时张量。模板不匹配或运行环境不支持时执行完整推理。不同附件之间不复用正文、模型结论或放行决定。保留逐段隐私检测、提示注入信号和边界判断的单独复核、审核完整性和发送前校验。
-- 设置 `WORKER_PREWARM_LOCAL_SCANNERS=true` 可在领取任务前预热。在隔离环境的 `backend/` 目录下，使用只读数据库连接运行 `python -m scripts.benchmark_office_windows --controls --phase-one A02-header.docx A03-hidden.xlsx`。只使用合成样本。命令对比启用和未启用模板预计算的批量路径，逐窗口核对模型输出及检测结果，任一不符即失败。
+- 在隔离环境的 `backend/` 目录下，使用只读数据库连接运行 `python -m scripts.benchmark_office_windows --controls --phase-one A02-header.docx A03-hidden.xlsx`。只使用合成样本。命令对比启用和未启用模板预计算的批量路径，逐窗口核对模型输出及检测结果，任一不符即失败。
+
+### 检测模型启动与常驻
+
+- API 在开放服务前、独立审核进程在领取首个任务前完成本地模型预热。内嵌模式只预热一轮。旧的 `WORKER_PREWARM_LOCAL_SCANNERS` 开关不再生效。部署前准备好本地权重、进程内存和正在使用的本地 Ollama 服务。必需模型加载或推理失败会阻止相应进程启动，修复后重启。独立部署要同时检查 API 就绪响应和当前审核进程的 `Local model warmup complete role=worker` 日志。
+- 各进程复用自己的检测器和已安装的隐私引擎。处理文件的进程额外预热 Office 批处理及 PaddleOCR，使用合成图执行检测、方向分类和文字识别。图片、Office 和 PDF 在同一专用线程复用一个 OCR 引擎。每次上传的文件仍独立识别和审核。
+- 仅向回环地址上的本地 Ollama 发送合成测试输入。检测规则绑定的本地模型通过 `keep_alive=-1` 取消空闲过期，启动时通过 `/api/ps` 检查驻留。仅 OCR 且关闭全部分类过滤时，已保存的本地分类模型可选预热，缺失不影响 OCR。外部提供商不接收预热请求。改绑模型后重启 API 和审核进程以更新常驻列表。Ollama 重启或内存不足导致的模型驱逐仍可能触发重新加载，运维可用 `ollama ps` 核实。
+- 对比 OCR 时，在 `backend/` 下用独立进程运行 `python -m scripts.benchmark_ocr_residency --baseline` 和 `python -m scripts.benchmark_ocr_residency --warm --expect-sha256 <基线输出的文本摘要>`。两次使用同一合成图，分别记录预热、首张和重复识别耗时。脚本禁止联网，需要提前准备本地 Paddle 权重。
 
 ## 用户管理更新后的验证
 

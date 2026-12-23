@@ -2,6 +2,7 @@ import json
 import re
 from urllib import error, request
 
+from ..local_ollama_warmup import detector_keep_alive
 from .base import BaseLLMClient
 from .openai_client import LLMProviderError
 
@@ -16,6 +17,7 @@ class OllamaClient(BaseLLMClient):
         payload = json.dumps(
             {
                 "model": model,
+                **detector_keep_alive(self.base_url, model),
                 "messages": self._without_thinking_mode(messages),
                 "stream": False,
                 "think": False,
@@ -55,6 +57,7 @@ class OllamaClient(BaseLLMClient):
         payload = json.dumps(
             {
                 "model": model,
+                **detector_keep_alive(self.base_url, model),
                 "messages": self._without_thinking_mode(messages),
                 "stream": True,
                 "think": False,

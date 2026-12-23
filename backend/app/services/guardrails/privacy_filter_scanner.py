@@ -63,6 +63,10 @@ class PrivacyFilterScanner:
     def model_reference(self) -> str:
         return str(self.model_path)
 
+    @classmethod
+    def has_local_checkpoint(cls) -> bool:
+        return cls._is_valid_checkpoint(cls._resolve_model_path(get_settings().privacy_filter_model_path))
+
     def warmup(self) -> None:
         if not self.enabled:
             raise RuntimeError("Privacy Filter scanner is disabled.")

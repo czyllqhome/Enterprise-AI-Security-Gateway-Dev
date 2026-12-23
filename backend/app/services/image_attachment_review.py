@@ -1,4 +1,4 @@
-from concurrent.futures import ThreadPoolExecutor, wait
+from concurrent.futures import Future, wait
 from pathlib import Path
 
 from ..schemas.file_review import FileReviewResult
@@ -6,20 +6,15 @@ from ..schemas.file_review_runtime import ExtractedDocument, ExtractedSegmentPay
 from ..schemas.image_recognition import ImageRecognitionConfig, ImageRecognitionResult, apply_thresholds
 from .attachment_integrity import current_file_review_policy
 from .file_extraction_service import image_metadata_document
-from .file_ocr_service import worker_ocr
+from .file_ocr_service import submit_ocr
 from .image_recognition import ImageObservation, ImageRecognitionService, OcrObservation
 from .original_file_review import review_local_segments
 from .system_setting_service import SystemSettingService
 
 
-# Only the extraction thread owns its Paddle predictor. Do not pass a database
-# session, the checkpoint store or any privacy scanner into this executor.
-_ocr_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="image-ocr")
-
-
-def _read_local_ocr(path: Path, verify_empty: bool) -> str:
+def _read_local_ocr(pending: Future[str]) -> str:
     try:
-        return worker_ocr().read_image(path, verify_empty=verify_empty)
+        return pending.result()
     except Exception as exc:
         raise RuntimeError("本地 OCR 检查未完成，请检查 OCR 引擎或图片清晰度。") from exc
 
@@ -35,9 +30,9 @@ def review_image_attachment(
     ocr_text = ""
     pending_ocr = None
     if not has_vision and document.coverage_complete:
-        pending_ocr = _ocr_executor.submit(_read_local_ocr, path, False)
+        pending_ocr = submit_ocr(path)
     elif document.coverage_complete and (config.mode == "both" or config.provider != "ollama"):
-        ocr_text = _read_local_ocr(path, True)
+        ocr_text = _read_local_ocr(submit_ocr(path, verify_empty=True))
         if ocr_text:
             kind = "privacy_ocr" if config.mode == "multimodal" else "image_ocr"
             document.segments.insert(0, ExtractedSegmentPayload("Image OCR", ocr_text, source_kind=kind))
@@ -46,7 +41,7 @@ def review_image_attachment(
         nonlocal ocr_text
         # Metadata and the filename have already been scanned on the calling
         # thread. The complete OCR text now goes through the very same gate.
-        ocr_text = pending_ocr.result()
+        ocr_text = _read_local_ocr(pending_ocr)
         if not ocr_text.strip():
             document.coverage_complete = False
             document.coverage_issues.append("Local OCR found no readable image text.")

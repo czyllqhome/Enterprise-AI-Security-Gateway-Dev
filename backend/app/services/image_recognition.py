@@ -14,6 +14,7 @@ from typing_extensions import TypedDict
 from ..core.config import get_settings
 from ..schemas.image_recognition import ImageConfidence, ImageRecognitionConfig
 from .file_vision_review import NoRedirect
+from .local_ollama_warmup import detector_keep_alive
 from .provider_credential_service import ProviderCredentialService
 
 
@@ -175,6 +176,7 @@ class ImageRecognitionService:
         payload = {"model": model, "messages": [system, user], "stream": False}
         if local:
             path = "/api/chat"
+            payload.update(detector_keep_alive(base_url, model))
             payload.update({"format": schema, "think": False, "options": {"temperature": 0}})
             opener = request.build_opener(request.ProxyHandler({}), NoRedirect())
         else:

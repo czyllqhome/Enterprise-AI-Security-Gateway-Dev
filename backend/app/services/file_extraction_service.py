@@ -12,7 +12,7 @@ from xml.etree import ElementTree
 from pathlib import Path
 
 from ..schemas.file_review_runtime import ExtractedDocument, ExtractedSegmentPayload, VisualReviewUnit
-from .file_ocr_service import FileOCRService, worker_ocr
+from .file_ocr_service import FileOCRService, submit_ocr
 
 logger = logging.getLogger(__name__)
 
@@ -313,7 +313,16 @@ class FileExtractionService:
     SUPPORTED_EXTENSIONS = {".docx", ".xlsx", ".pptx", ".pdf", ".png", ".jpg", ".jpeg", ".bmp", ".webp"}
 
     def __init__(self, ocr_service: FileOCRService | None = None) -> None:
-        self.ocr_service = ocr_service or worker_ocr()
+        self.ocr_service = ocr_service
+
+    def _image_to_text(self, path: Path) -> str:
+        if self.ocr_service is not None:
+            return self.ocr_service.image_to_text(path)
+        try:
+            return submit_ocr(path).result()
+        except Exception:
+            logger.warning("Local OCR could not complete the image review.")
+            return ""
 
     def extract(self, file_path: str | Path) -> ExtractedDocument:
         path = Path(file_path)
@@ -608,7 +617,7 @@ class FileExtractionService:
 
     def _extract_image(self, path: Path) -> ExtractedDocument:
         document = image_metadata_document(path)
-        text = self.ocr_service.image_to_text(path)
+        text = self._image_to_text(path)
         if text:
             document.segments.insert(0, ExtractedSegmentPayload("Image", text, source_kind="image_ocr"))
             document.plain_text = text + "\n" + document.plain_text
@@ -623,6 +632,6 @@ class FileExtractionService:
             handle.write(payload)
             temp_path = Path(handle.name)
         try:
-            return self.ocr_service.image_to_text(temp_path)
+            return self._image_to_text(temp_path)
         finally:
             temp_path.unlink(missing_ok=True)

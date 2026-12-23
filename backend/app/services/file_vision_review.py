@@ -8,6 +8,7 @@ from urllib.parse import urlparse
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from ..core.config import get_settings
+from .local_ollama_warmup import detector_keep_alive
 
 
 class VisualReviewResult(BaseModel):
@@ -52,6 +53,7 @@ class FileVisionReviewer:
             "Return exactly the requested JSON schema."
         )
         payload = {"model": settings.file_review_vision_model, "stream": False,
+                   **detector_keep_alive(settings.file_review_vision_base_url, settings.file_review_vision_model),
                    "format": VisualReviewResult.model_json_schema(),
                    "messages": [{"role": "user", "content": prompt,
                                  "images": [base64.b64encode(unit.image_bytes).decode("ascii")]}]}

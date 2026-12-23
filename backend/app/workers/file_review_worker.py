@@ -8,6 +8,8 @@ from uuid import uuid4
 
 from ..core.config import get_settings
 from ..core.db import configure_database
+from ..core.logging import configure_logging
+from ..services.model_warmup import warmup_local_models
 from .document_worker import run_one
 
 
@@ -56,24 +58,10 @@ class FileReviewWorker:
 
 
 def main() -> None:
+    configure_logging()
     configure_database()
+    warmup_local_models(role="worker")
     worker = FileReviewWorker()
-    if worker.settings.worker_prewarm_local_scanners:
-        from ..core.db import SessionLocal
-        from ..services.guardrails.llm_guard_service import get_guardrail_service
-        from ..services.system_setting_service import SystemSettingService
-
-        try:
-            with SessionLocal() as db:
-                config = SystemSettingService(db).get_pii_config()
-            guard = get_guardrail_service()
-            guard.warmup_pii(config)
-            prefix_tokens = guard.warmup_office()
-            logger.info("Office public policy prefill tokens=%s", prefix_tokens)
-            logger.info("Local scanner warmup finished before claiming files.")
-        except Exception:
-            # Normal reviews still enforce the complete policy on every file.
-            logger.warning("Local scanner warmup failed. Retrying at review time.")
     try:
         worker.run_forever()
     except KeyboardInterrupt:

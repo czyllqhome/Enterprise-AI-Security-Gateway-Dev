@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import logging
 import tarfile
-from threading import local
+import tempfile
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
+from threading import local
 
 from ..core.config import get_settings
 from ..core.local_model_device import resolve_local_model_device
@@ -12,12 +14,40 @@ logger = logging.getLogger(__name__)
 _worker = local()
 
 
-def worker_ocr() -> "FileOCRService":
-    """Reuse one Paddle engine per worker thread, never share a predictor across threads."""
+def _start_ocr_thread() -> None:
+    _worker.owner = True
+
+
+# All document and image paths use this thread, including startup warmup.
+# Only paths and OCR text cross the boundary, never a predictor or DB session.
+_ocr_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="image-ocr", initializer=_start_ocr_thread)
+
+
+def _read_on_worker(path: str | Path, verify_empty: bool) -> str:
     service = getattr(_worker, "service", None)
     if service is None or service.settings is not get_settings() or service._load_error is not None:
         _worker.service = service = FileOCRService()
-    return service
+    return service.read_image(path, verify_empty=verify_empty)
+
+
+def submit_ocr(path: str | Path, *, verify_empty: bool = False) -> Future[str]:
+    """Keep the input file alive until the returned future has finished."""
+    if getattr(_worker, "owner", False):
+        raise RuntimeError("A PaddleOCR worker cannot queue another OCR request on itself.")
+    return _ocr_executor.submit(_read_on_worker, path, verify_empty)
+
+
+def warmup_ocr() -> None:
+    """Exercise detection, orientation and recognition on a synthetic line of text."""
+    from PIL import Image, ImageDraw, ImageFont
+
+    with tempfile.TemporaryDirectory(prefix="gateway-ocr-warmup-") as directory:
+        path = Path(directory) / "sample.png"
+        with Image.new("RGB", (480, 128), "white") as sample:
+            ImageDraw.Draw(sample).text((32, 24), "OCR 12345", fill="black", font=ImageFont.load_default(size=64))
+            sample.save(path)
+        if not submit_ocr(path).result().strip():
+            raise RuntimeError("PaddleOCR could not read its warmup sample.")
 
 
 class FileOCRService:
@@ -125,11 +155,12 @@ class FileOCRService:
             return self._ocr_engine
         except Exception as exc:
             self._load_error = exc
-            logger.warning("PaddleOCR is unavailable; OCR features will be skipped. reason=%s", exc)
+            logger.warning("PaddleOCR initialization failed. error=%s", type(exc).__name__)
             return None
 
     def _create_engine(self, paddle_ocr, det_model_dir: str, rec_model_dir: str, cls_model_dir: str):
         return paddle_ocr(
+            show_log=False,
             use_angle_cls=True,
             use_gpu=self.device == "cuda",
             lang="ch",

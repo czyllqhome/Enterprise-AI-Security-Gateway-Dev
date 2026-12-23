@@ -9,6 +9,7 @@ from ..core.config import get_settings
 from ..models.provider_credential import ProviderCredential
 from ..schemas.providers import ProviderConnectionResult
 from .llm.bedrock_client import BedrockClient
+from .local_ollama_warmup import detector_keep_alive
 
 
 _TEST_PROMPT = "Reply only with OK."
@@ -23,6 +24,7 @@ def _test_http(draft: ProviderCredential) -> str | None:
     body = {"model": draft.default_model, "messages": [{"role": "user", "content": _TEST_PROMPT}], "stream": False}
     if local:
         path = "/api/chat"
+        body.update(detector_keep_alive(draft.base_url, draft.default_model))
         body.update({"think": False, "options": {"num_predict": 8}})
     else:
         path = "/chat/completions"

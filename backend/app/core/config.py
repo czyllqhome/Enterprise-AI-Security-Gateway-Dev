@@ -131,7 +131,6 @@ class Settings(BaseSettings):
     file_review_max_upload_mb: int = Field(default=20, alias="FILE_REVIEW_MAX_UPLOAD_MB")
     file_review_worker_mode: str = Field(default="embedded", alias="FILE_REVIEW_WORKER_MODE")
     file_review_worker_poll_seconds: float = Field(default=1.0, alias="FILE_REVIEW_WORKER_POLL_SECONDS")
-    worker_prewarm_local_scanners: bool = Field(default=False, alias="WORKER_PREWARM_LOCAL_SCANNERS")
     file_review_job_lease_seconds: int = Field(default=1800, alias="FILE_REVIEW_JOB_LEASE_SECONDS")
     file_review_job_max_attempts: int = Field(default=3, alias="FILE_REVIEW_JOB_MAX_ATTEMPTS")
     file_review_chunk_workers: int = Field(default=4, alias="FILE_REVIEW_CHUNK_WORKERS")

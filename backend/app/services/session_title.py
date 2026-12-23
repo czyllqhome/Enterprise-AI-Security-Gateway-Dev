@@ -7,6 +7,7 @@ from urllib.parse import urlsplit
 
 from ..core.config import Settings
 from .file_vision_review import NoRedirect
+from .local_ollama_warmup import detector_keep_alive
 
 
 DEFAULT_TITLE = "新对话"
@@ -39,6 +40,7 @@ def summarize_question(question: str, settings: Settings) -> str | None:
             return None
         payload = {
             "model": model, "stream": False, "think": False,
+            **detector_keep_alive(base, model),
             "messages": [
                 {"role": "system", "content": (
                     "用用户问题的语言概括主题，只输出一个简短的会话标题，中文不超过16字。"

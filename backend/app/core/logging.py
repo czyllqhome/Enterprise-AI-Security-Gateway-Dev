@@ -33,6 +33,9 @@ def configure_logging() -> None:
         access.addFilter(AuthQueryFilter())
     # Identity library debug output may contain authorization payloads.
     logging.getLogger("msal").setLevel(logging.CRITICAL)
+    # Paddle changes the root logger to WARNING at import time. Keep our
+    # startup completion and worker lifecycle messages visible afterwards.
+    logging.getLogger("app").setLevel(logging.INFO)
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",

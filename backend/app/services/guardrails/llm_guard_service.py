@@ -344,6 +344,44 @@ class GuardrailService:
             return 0
         return self._qwen3guard_scanner.warmup_office()
 
+    def warmup_detectors(self, enabled: list[str], pii: PiiConfig, *, include_files: bool) -> None:
+        """Initialize the same long-lived engines and executors that process requests."""
+        active = set(self._normalize_enabled_scanners(enabled))
+        qwen = self._qwen3guard_scanner
+        if qwen is None and active & {"prompt_injection", "ban_topics"}:
+            raise RuntimeError("Required Qwen3Guard is unavailable.")
+        if qwen is not None:
+            # The constructor already ran a real single-prompt inference.
+            if include_files:
+                executor = self._executors["qwen3guard"]
+                tokens = executor.submit(self.warmup_office).result()
+                executor.submit(qwen.scan_prompts, ["Good morning.", "When does the meeting start?"]).result()
+                logger.info("Office public policy prefill tokens=%d", tokens)
+            logger.info("Qwen3Guard ready")
+
+        if self._bancode_scanner is not None:
+            # The regular wrapper bypasses the classifier for plain text.
+            self._executors["bancode"].submit(self._bancode_scanner.scan, "The meeting starts at noon.").result()
+            logger.info("BanCode classifier ready")
+        elif "bancode" in active:
+            raise RuntimeError("Required BanCode classifier is unavailable.")
+
+        engines = set()
+        if "pii" in active:
+            engines.add(pii.engine)
+        # Keep installed alternatives hot for administrator switches, without
+        # downloading weights for inactive engines or changing the active policy.
+        if "unavailable" not in model_versions().values():
+            engines.add("presidio")
+        if self.settings.privacy_filter_enabled and PrivacyFilterScanner.has_local_checkpoint():
+            engines.add("privacy_filter")
+        for engine in sorted(engines):
+            config = pii if engine == pii.engine else PiiConfig(engine=engine)
+            self._executors["pii"].submit(self.warmup_pii, config).result()
+            logger.info("PII detector ready engine=%s", engine)
+        if pii.engine in engines:
+            self._pii_checked_revision = pii.revision
+
     def warmup_pii(self, config: PiiConfig) -> None:
         if config.engine == "presidio":
             self._presidio_scanner.warmup()

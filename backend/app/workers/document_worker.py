@@ -6,6 +6,7 @@ import threading
 
 from ..core.db import SessionLocal, configure_database
 from ..core.logging import configure_logging
+from ..services.model_warmup import warmup_local_models
 from ..services.review_job_service import claim_job, finish_job, heartbeat, ReviewLeaseLost
 from ..services.file_review_service import FileReviewService
 
@@ -52,6 +53,7 @@ def main():
     args = parser.parse_args()
     configure_logging()
     configure_database()
+    warmup_local_models(role="worker")
     stopping = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stopping.set())

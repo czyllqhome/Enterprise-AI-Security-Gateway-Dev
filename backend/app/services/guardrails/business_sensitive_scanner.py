@@ -18,6 +18,7 @@ from ...schemas.rule_policy import (
     BUSINESS_SENSITIVE_CATEGORIES, BusinessSensitiveCategoryName, RulePolicySettings, business_key,
 )
 from ..file_vision_review import NoRedirect
+from ..local_ollama_warmup import detector_keep_alive
 from ..provider_credential_service import ProviderCredentialNotFoundError, ProviderCredentialService
 
 logger = logging.getLogger(__name__)
@@ -278,6 +279,7 @@ class OllamaClient:
             {
                 "model": self.model,
                 "prompt": no_think_prompt,
+                **detector_keep_alive(self.base_url, self.model),
                 "stream": False,
                 "format": self.schema,
                 "think": False,

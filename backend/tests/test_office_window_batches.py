@@ -1,5 +1,5 @@
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock
+from unittest.mock import Mock
 
 import pytest
 
@@ -101,30 +101,29 @@ def test_chunk_limit_and_long_text_are_not_bypassed(monkeypatch):
     assert result.failed_locations == ["Local PII scan chunk limit exceeded."]
 
 
-@pytest.mark.parametrize("enabled,fail", [(True, False), (True, True), (False, False)])
-def test_worker_prewarm_is_opt_in_and_never_consumes_a_job(monkeypatch, enabled, fail):
-    from app.core import db
-    from app.services import system_setting_service
-    from app.services.guardrails import llm_guard_service
+@pytest.mark.parametrize("fail", [False, True])
+def test_worker_must_prewarm_before_polling(monkeypatch, fail):
     from app.workers import file_review_worker as entry
 
     events = []
     worker = Mock()
-    worker.settings.worker_prewarm_local_scanners = enabled
     worker.run_forever.side_effect = lambda: events.append("poll")
-    scanner = Mock()
 
-    def warmup(config):
+    def warmup(*, role):
+        assert role == "worker"
         events.append("warmup")
         if fail:
             raise RuntimeError()
 
-    scanner.warmup_pii.side_effect = warmup
+    monkeypatch.setattr(entry, "configure_logging", Mock())
+    monkeypatch.setattr(entry, "warmup_local_models", warmup)
     monkeypatch.setattr(entry, "configure_database", Mock())
     monkeypatch.setattr(entry, "FileReviewWorker", lambda: worker)
-    monkeypatch.setattr(db, "SessionLocal", MagicMock())
-    monkeypatch.setattr(system_setting_service, "SystemSettingService", Mock())
-    monkeypatch.setattr(llm_guard_service, "get_guardrail_service", lambda: scanner)
-    entry.main()
-    assert events == (["warmup", "poll"] if enabled else ["poll"])
+    if fail:
+        with pytest.raises(RuntimeError):
+            entry.main()
+        assert events == ["warmup"]
+    else:
+        entry.main()
+        assert events == ["warmup", "poll"]
     worker.run_once.assert_not_called()

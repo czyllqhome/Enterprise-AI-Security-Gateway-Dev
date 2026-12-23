@@ -20,8 +20,7 @@ from .core.db import Base, SessionLocal, configure_database
 from .core.logging import configure_logging
 from .models import ChatLog, ChatMessage, ChatSession, ProviderCredential, ScanEvent, SystemSetting, UploadedFile, User  # noqa: F401
 from .services.auth_service import ensure_default_admin
-from .services.guardrails.llm_guard_service import get_guardrail_service
-from .services.system_setting_service import SystemSettingService
+from .services.model_warmup import warmup_local_models
 from .workers.file_review_worker import FileReviewWorker
 
 
@@ -69,23 +68,14 @@ async def lifespan(_: FastAPI):
             raise RuntimeError("PII database migration required: run alembic upgrade head before starting the API.")
     Base.metadata.create_all(bind=engine)
     ensure_schema_compatibility(engine)
-    db = SessionLocal()
     file_review_worker: FileReviewWorker | None = None
-    try:
+    with SessionLocal() as db:
         ensure_default_admin(db)
-        # Model loading and real scanner warmups happen before readiness can pass,
-        # so the first user request never pays the cold-start cost.
-        guardrails = get_guardrail_service()
-        try:
-            guardrails.warmup_pii(SystemSettingService(db).get_pii_config())
-        except RuntimeError:
-            # Keep administrative settings accessible so the engine can be repaired/switched.
-            pass
-        if get_settings().file_review_worker_mode.strip().lower() == "embedded":
-            file_review_worker = FileReviewWorker()
-            file_review_worker.start()
-    finally:
-        db.close()
+    embedded = get_settings().file_review_worker_mode.strip().lower() == "embedded"
+    warmup_local_models(role="embedded" if embedded else "api")
+    if embedded:
+        file_review_worker = FileReviewWorker()
+        file_review_worker.start()
     try:
         yield
     finally:

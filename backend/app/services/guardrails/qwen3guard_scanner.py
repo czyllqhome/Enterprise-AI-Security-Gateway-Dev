@@ -186,7 +186,9 @@ class Qwen3GuardScanner:
         if AutoTokenizer is None or AutoModelForCausalLM is None:
             raise RuntimeError("transformers is unavailable for Qwen3Guard scanner.")
         _load_qwen3guard_artifacts(self.model_reference, self.device)
-        self.scan_prompt("This is a scanner warmup check.")
+        result = self.scan_prompt("This is a scanner warmup check.")
+        if self._parse_output(result.raw_output)[0] is None:
+            raise RuntimeError("Qwen3Guard returned an invalid warmup verdict.")
 
     def scan_prompt(self, text: str) -> Qwen3GuardModerationResult:
         candidate = (text or "").strip()
