@@ -8,7 +8,7 @@ import time
 import hashlib
 import json
 from concurrent.futures import Future, ThreadPoolExecutor, wait
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from importlib.util import find_spec
 from pathlib import Path
 from contextlib import contextmanager
@@ -51,6 +51,42 @@ class GuardrailUnavailableError(RuntimeError):
         self.degraded_scanners = degraded_scanners
         self.scanner_timings = scanner_timings
         super().__init__(f"Required scanners are unavailable: {', '.join(degraded_scanners)}")
+
+
+@dataclass
+class _ScanRun:
+    """Per-request scanner values and timings under a single deadline."""
+
+    started: float
+    deadline: float
+    values: dict[str, Any] = field(default_factory=dict)
+    timings: dict[str, dict[str, Any]] = field(default_factory=dict)
+    degraded: list[str] = field(default_factory=list)
+
+    @classmethod
+    def start(cls, timeout_ms: int) -> _ScanRun:
+        started = time.perf_counter()
+        return cls(started, started + max(timeout_ms, 1) / 1000)
+
+    def collect(self, tasks: dict[str, Future]) -> None:
+        remaining = max(0.0, self.deadline - time.perf_counter())
+        done, _ = wait(tasks.values(), timeout=remaining)
+        for name, future in tasks.items():
+            if future not in done:
+                future.cancel()
+                self.degraded.append(name)
+                self.timings[name] = {
+                    "status": "timeout", "queue_ms": 0.0, "execution_ms": 0.0,
+                    "total_ms": round(remaining * 1000, 3), "error": "ScannerTimeout",
+                }
+                continue
+            outcome = future.result()
+            self.timings[name] = outcome["timing"]
+            if outcome["error"] is not None:
+                self.degraded.append(name)
+            else:
+                self.values[name] = outcome["value"]
+
 
 try:
     from llm_guard.input_scanners import BanCode
@@ -355,11 +391,9 @@ class GuardrailService:
             if "pii" in enabled_for_preflight:
                 self._scan_pii_or_raise(text, pii_config)
             strict_mode = True
-        scan_started = time.perf_counter()
+        run = _ScanRun.start(self.settings.scanner_total_deadline_ms)
         enabled = self._normalize_enabled_scanners(enabled_scanners)
         enabled_set = set(enabled)
-        scanner_timings: dict[str, dict[str, Any]] = {}
-        degraded_scanners: list[str] = []
         futures: dict[str, Future] = {}
 
         if enabled_set & {"prompt_injection", "ban_topics"}:
@@ -374,33 +408,85 @@ class GuardrailService:
                 "pii",
                 lambda: self._scan_pii_or_raise(text, pii_config),
             )
-        timeout_seconds = max(self.settings.scanner_total_deadline_ms, 1) / 1000
-        deadline = scan_started + timeout_seconds
-        values: dict[str, Any] = {}
-        effective_strict_mode = self.settings.scanner_strict_mode if strict_mode is None else strict_mode
-
-        def collect(tasks: dict[str, Future]) -> None:
-            remaining = max(0.0, deadline - time.perf_counter())
-            done, _ = wait(tasks.values(), timeout=remaining)
-            for name, future in tasks.items():
-                if future not in done:
-                    future.cancel()
-                    degraded_scanners.append(name)
-                    scanner_timings[name] = {
-                        "status": "timeout", "queue_ms": 0.0, "execution_ms": 0.0,
-                        "total_ms": round(remaining * 1000, 3), "error": "ScannerTimeout",
-                    }
-                    continue
-                outcome = future.result()
-                scanner_timings[name] = outcome["timing"]
-                if outcome["error"] is not None:
-                    degraded_scanners.append(name)
-                else:
-                    values[name] = outcome["value"]
-
         # Local checks run concurrently. The business scanner can be external,
         # so it must never race masking or receive a locally blocked prompt.
-        collect(futures)
+        run.collect(futures)
+        return self._finish_scan(
+            text, enabled, pii_config, rule_policy, run, db=db, business_runtime=business_runtime,
+            business_runtime_unavailable=business_runtime_unavailable, reserved_placeholders=reserved_placeholders,
+            strict_mode=self.settings.scanner_strict_mode if strict_mode is None else strict_mode,
+        )
+
+    def scan_file_batch(
+        self, texts: list[str], *, enabled_scanners: list[str], pii_config: PiiConfig, rule_policy: RulePolicy,
+    ) -> list[GuardrailScanResult]:
+        """Run independent local Office checks. A failed batch never returns partial results."""
+        if (not isinstance(texts, list) or not 2 <= len(texts) <= 4
+                or any(not isinstance(text, str) or not text.strip() for text in texts)):
+            raise ValueError("Expected two to four nonempty document windows.")
+        allowed = {"pii", "privacy_filter", "prompt_injection", "ban_topics", "custom_regex", "bancode"}
+        if (not enabled_scanners or not set(enabled_scanners) <= allowed
+                or not isinstance(pii_config, PiiConfig) or not isinstance(rule_policy, RulePolicy)
+                or rule_policy.personal_business_rules):
+            raise ValueError("File batches require an explicit local-only policy.")
+        enabled = self._normalize_enabled_scanners(enabled_scanners)
+        if "pii" not in enabled or not {"prompt_injection", "ban_topics"}.intersection(enabled):
+            raise ValueError("File batches require PII and Qwen3Guard.")
+        scanner = self._qwen3guard_scanner
+        if scanner is None:
+            raise RuntimeError("Qwen3Guard is unavailable.")
+
+        windows = list(texts)
+        run = _ScanRun.start(self.settings.scanner_total_deadline_ms)
+
+        def each_window(operation, *args):
+            values = []
+            for text in windows:
+                if time.perf_counter() >= run.deadline:
+                    raise TimeoutError("File scan deadline exceeded.")
+                values.append(operation(text, *args))
+            return values
+
+        futures = {
+            "qwen3guard": self._submit_scanner("qwen3guard", lambda: scanner.scan_prompts(windows)),
+            "pii": self._submit_scanner("pii", lambda: each_window(self._scan_pii_or_raise, pii_config)),
+        }
+        if "bancode" in enabled:
+            futures["bancode"] = self._submit_scanner("bancode", lambda: each_window(self._scan_with_bancode))
+        run.collect(futures)
+        if run.degraded:
+            raise GuardrailUnavailableError(run.degraded, run.timings)
+        if time.perf_counter() >= run.deadline:
+            raise TimeoutError("File scan deadline exceeded.")
+        for name in futures:
+            if (run.timings[name]["status"] != "ok" or not isinstance(run.values[name], list)
+                    or len(run.values[name]) != len(windows)):
+                raise RuntimeError("Invalid file scanner batch result.")
+
+        results = []
+        policy = rule_policy.for_original_file()
+        for index, text in enumerate(windows):
+            row = _ScanRun(run.started, run.deadline)
+            row.values = {name: values[index] for name, values in run.values.items()}
+            verdict = row.values["qwen3guard"]
+            if (not isinstance(verdict, Qwen3GuardModerationResult)
+                    or Qwen3GuardScanner._parse_output(verdict.raw_output) != (verdict.safety_label, verdict.categories)
+                    or not isinstance(row.values["pii"], list)
+                    or ("bancode" in enabled and not isinstance(row.values["bancode"], bool))):
+                raise RuntimeError("Invalid file scanner window result.")
+            row.timings = {name: {**timing, "batch_size": len(windows)} for name, timing in run.timings.items()}
+            results.append(self._finish_scan(text, enabled, pii_config, policy, row, strict_mode=True))
+            if time.perf_counter() >= run.deadline:
+                raise TimeoutError("File scan deadline exceeded.")
+        return results
+
+    def _finish_scan(
+        self, text: str, enabled: list[str], pii_config: PiiConfig, rule_policy: RulePolicy, run: _ScanRun,
+        *, strict_mode: bool, db: Session | None = None, business_runtime: Any | None = None,
+        business_runtime_unavailable: bool = False, reserved_placeholders: set[str] | None = None,
+    ) -> GuardrailScanResult:
+        enabled_set = set(enabled)
+        values, scanner_timings, degraded_scanners = run.values, run.timings, run.degraded
         qwen3guard_moderation = values.get("qwen3guard", Qwen3GuardModerationResult())
         bancode_triggered = bool(values.get("bancode", False))
         prompt_injection_triggered = (
@@ -461,10 +547,10 @@ class GuardrailService:
                         runtime = business_runtime or self._resolve_business_sensitive_runtime(db)
                         if rule_policy.disabled_business_categories and isinstance(runtime, BusinessSensitiveRuntimeConfig):
                             runtime = replace(runtime, disabled_categories=rule_policy.disabled_business_categories)
-                        if time.perf_counter() >= deadline:
+                        if time.perf_counter() >= run.deadline:
                             error = "ScannerTimeout"
                         else:
-                            collect({name: self._submit_scanner(
+                            run.collect({name: self._submit_scanner(
                                 name, lambda: self._scan_business_sensitive_or_raise(business_text, runtime),
                             )})
                     except Exception as exc:
@@ -479,7 +565,7 @@ class GuardrailService:
         required_failures = [
             name for name in degraded_scanners if name in {"qwen3guard", "pii", "business_sensitive"}
         ]
-        if required_failures and effective_strict_mode:
+        if required_failures and strict_mode:
             raise GuardrailUnavailableError(required_failures, scanner_timings)
 
         business_sensitive_result = values.get(
@@ -580,7 +666,7 @@ class GuardrailService:
             entity_types=sorted({entity.type for entity in entities}),
             scanner_timings=scanner_timings,
             degraded_scanners=degraded_scanners,
-            scan_duration_ms=round((time.perf_counter() - scan_started) * 1000, 3),
+            scan_duration_ms=round((time.perf_counter() - run.started) * 1000, 3),
             business_sensitive_result=business_sensitive_payload,
         )
 

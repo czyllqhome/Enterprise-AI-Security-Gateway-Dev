@@ -164,6 +164,53 @@ class Qwen3GuardScanner:
             raw_output=raw_output,
         )
 
+    def scan_prompts(self, texts: list[str]) -> list[Qwen3GuardModerationResult]:
+        """Moderate a caller-bounded batch of independent document windows."""
+        if not texts:
+            return []
+        if not self.enabled:
+            raise RuntimeError("Qwen3Guard scanner is disabled.")
+        candidates = [(text or "").strip() for text in texts]
+        if not all(candidates):
+            raise ValueError("Qwen3Guard batches require nonempty prompts.")
+
+        tokenizer, model = _load_qwen3guard_artifacts(self.model_reference, self.device)
+        rendered = [
+            tokenizer.apply_chat_template([{"role": "user", "content": text}], tokenize=False)
+            for text in candidates
+        ]
+        # Pad the encodings locally. Enabling padding on the shared fast
+        # tokenizer's backend can affect concurrent single-prompt calls.
+        encoded = tokenizer(rendered, padding=False, truncation=False, return_attention_mask=True)
+        model_inputs = tokenizer.pad(
+            encoded, padding=True, padding_side="left", return_attention_mask=True, return_tensors="pt",
+        )
+        if len(model_inputs.input_ids) != len(texts) or len(model_inputs.attention_mask) != len(texts):
+            raise RuntimeError("Qwen3Guard input count mismatch.")
+        input_device = _resolve_input_device(model)
+        if input_device is not None:
+            model_inputs = model_inputs.to(input_device)
+        with torch.inference_mode() if torch is not None else nullcontext():
+            generated_ids = model.generate(
+                **model_inputs,
+                max_new_tokens=self.max_new_tokens,
+                do_sample=False,
+            )
+        if len(generated_ids) != len(texts):
+            raise RuntimeError("Qwen3Guard output count mismatch.")
+
+        results = []
+        # Generation appends tokens after the padded width, including for
+        # shorter inputs. Never decode any part of a user's prompt as a verdict.
+        width = len(model_inputs.input_ids[0])
+        for row in generated_ids:
+            raw_output = tokenizer.decode(row[width:].tolist(), skip_special_tokens=True)
+            safety_label, categories = self._parse_output(raw_output)
+            if safety_label is None:
+                raise RuntimeError("Qwen3Guard returned an invalid batch verdict.")
+            results.append(Qwen3GuardModerationResult(safety_label, categories, raw_output))
+        return results
+
     @property
     def runtime_device(self) -> str | None:
         _, model = _load_qwen3guard_artifacts(self.model_reference, self.device)

@@ -1,4 +1,5 @@
 """Local privacy/safety gate must finish before any remote file review."""
+import logging
 import re
 from collections import Counter
 from collections.abc import Iterable
@@ -7,12 +8,15 @@ from itertools import chain
 
 from ..schemas.file_review import FileReviewHit, FileReviewResult
 from ..schemas.file_review_runtime import ExtractedSegmentPayload
+from ..schemas.guardrail import GuardrailScanResult
 from ..schemas.pii import PiiConfig, FilePiiResult, PiiFinding
 from ..schemas.rule_policy import RulePolicy
 from .guardrails.presidio_scanner import text_windows, model_versions
 from .guardrails.business_sensitive_scanner import match_custom_business
 from .attachment_integrity import review_policy_hash
 from ..core.config import get_settings
+
+logger = logging.getLogger(__name__)
 
 
 # Short series codes on administrative documents can be tagged as an
@@ -40,8 +44,10 @@ def review_original_document(
     document, business_reviewer, guardrails, enabled_scanners, db, visual_reviewer=None,
     checkpoints=None, business_result: FileReviewResult | None = None,
     pii_config: PiiConfig | None = None, business_review=None, rule_policy: RulePolicy | None = None,
+    *, batch_office: bool = False,
 ):
-    result = review_local_segments(document, guardrails, enabled_scanners, db, pii_config, checkpoints, rule_policy)
+    result = review_local_segments(document, guardrails, enabled_scanners, db, pii_config, checkpoints,
+                                   rule_policy, batch_office=batch_office)
     if result.review_decision == "block" or result.pii_result.status != "passed":
         return result
     if checkpoints and business_reviewer is not None:
@@ -126,9 +132,31 @@ def _scan_groups(segments: Iterable[ExtractedSegmentPayload]):
         yield group
 
 
+def _inference_groups(groups, batch_office):
+    """Look ahead only for short, single-window Office groups. Never join their contents."""
+    if not batch_office:
+        for group in groups:
+            yield [group]
+        return
+    pending = []
+    for group in groups:
+        if len(group.content) > 256 or not group.content.strip():
+            if pending:
+                yield pending
+                pending = []
+            yield [group]
+            continue
+        pending.append(group)
+        if len(pending) == 4:
+            yield pending
+            pending = []
+    if pending:
+        yield pending
+
+
 def review_local_segments(
     document, guardrails, enabled_scanners, db, pii_config, checkpoints, rule_policy=None,
-    *, deferred_segments: Iterable[ExtractedSegmentPayload] = (),
+    *, deferred_segments: Iterable[ExtractedSegmentPayload] = (), batch_office: bool = False,
 ):
     config = pii_config or PiiConfig()
     file_policy = (rule_policy or RulePolicy()).for_original_file()
@@ -191,9 +219,38 @@ def review_local_segments(
     safety_blocked = False
     count = 0
     chunk_limit = get_settings().pii_file_max_chunks
-    # Consume pending extraction only after the available segments. All segments
-    # share the same limits, scanner checks, checkpoints and failure state.
-    for group in _scan_groups(chain(document.segments, deferred_segments)):
+    # The regular cache holds post-processed hits. Prefetch only the underlying
+    # independent model outputs, keeping file-name exemptions and offsets local.
+    batch_office = batch_office and bool({"prompt_injection", "ban_topics"}.intersection(scanners))
+    prefetched: dict[str, GuardrailScanResult] = {}
+
+    def ordered_groups():
+        nonlocal batch_office
+        groups = _scan_groups(chain(document.segments, deferred_segments))
+        for batch in _inference_groups(groups, batch_office):
+            prefetched.clear()
+            if batch_office and len(batch) > 1 and count + len(batch) <= chunk_limit:
+                texts = list(dict.fromkeys(g.content for g in batch
+                    if (g.rows[0].location == "Original filename", g.content) not in cache))
+                if len(texts) > 1:
+                    try:
+                        scans = guardrails.scan_file_batch(
+                            texts, enabled_scanners=scanners, pii_config=config, rule_policy=safety_policy,
+                        )
+                        if len(scans) != len(texts) or any(
+                            scan.original_text != text or scan.degraded_scanners
+                            for scan, text in zip(scans, texts)
+                        ):
+                            raise ValueError("Unexpected local batch results.")
+                        prefetched.update(zip(texts, scans))
+                    except Exception:
+                        # Retry every window independently. Normal fail-closed
+                        # handling below still applies to unavailable scanners.
+                        logger.warning("Office batch unavailable. Retrying individual windows.")
+                        batch_office = False
+            yield from batch
+
+    for group in ordered_groups():
         rows = group.rows
         if count >= chunk_limit:
             pii.failed_locations.append("Local PII scan chunk limit exceeded.")
@@ -215,8 +272,10 @@ def review_local_segments(
             key = (location == "Original filename" and text == content, text)
 
             def evaluate():
-                scan = guardrails.scan_text(text, enabled_scanners=scanners, db=db,
-                                            strict_mode=False, pii_config=config, rule_policy=safety_policy)
+                scan = prefetched.get(text)
+                if scan is None:
+                    scan = guardrails.scan_text(text, enabled_scanners=scanners, db=db,
+                                                strict_mode=False, pii_config=config, rule_policy=safety_policy)
                 entities = scan.entities
                 if key[0] and entities:
                     entities = [e for e in entities if not _is_series_label(text, e)]

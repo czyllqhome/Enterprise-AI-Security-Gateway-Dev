@@ -289,9 +289,19 @@ class FileReviewService:
                 else:
                     extracted = FileExtractionService().extract(review_path)
                     extracted.segments.append(ExtractedSegmentPayload("Original filename", record.original_filename))
+                    # Manual retries reset the attempt counter. Let the checkpoint
+                    # store serve saved windows before doing any speculative work.
+                    batch_office = (
+                        suffix in {".docx", ".xlsx", ".pptx"} and record.attempt_count <= 1
+                        and (not checkpoints or db.scalar(select(ReviewCheckpoint.id).where(
+                            ReviewCheckpoint.file_id == file_id, ReviewCheckpoint.policy_hash == policy,
+                            ReviewCheckpoint.kind == "privacy_v2", ReviewCheckpoint.state == "completed",
+                        ).limit(1)) is None)
+                    )
                     review = review_original_document(
                         extracted, None, get_guardrail_service(), enabled, db,
                         checkpoints=checkpoints, pii_config=pii_config, rule_policy=rule_policy,
+                        batch_office=batch_office,
                         business_review=lambda: self._review_business(db, record, original_bytes, extracted, checkpoints),
                     )
             if lease_token:

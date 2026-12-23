@@ -58,6 +58,19 @@ class FileReviewWorker:
 def main() -> None:
     configure_database()
     worker = FileReviewWorker()
+    if worker.settings.worker_prewarm_local_scanners:
+        from ..core.db import SessionLocal
+        from ..services.guardrails.llm_guard_service import get_guardrail_service
+        from ..services.system_setting_service import SystemSettingService
+
+        try:
+            with SessionLocal() as db:
+                config = SystemSettingService(db).get_pii_config()
+            get_guardrail_service().warmup_pii(config)
+            logger.info("Local scanner warmup finished before claiming files.")
+        except Exception:
+            # Normal reviews still enforce the complete policy on every file.
+            logger.warning("Local scanner warmup failed. Retrying at review time.")
     try:
         worker.run_forever()
     except KeyboardInterrupt:
