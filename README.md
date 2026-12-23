@@ -279,11 +279,15 @@ QWEN3GUARD_DEVICE=inherit
 uv run python scripts/benchmark_scanners.py --samples 5
 ```
 
-## 部署时数据库迁移
+## AWS 更新与数据库迁移
 
-单台 AWS Ubuntu EC2 的完整部署步骤（包含从 `codex/original-attachment-security` 分支 clone、PostgreSQL、systemd、Nginx、HTTPS、验收、升级和回滚）见 [`docs/aws-ubuntu-ec2-deployment-sop.md`](docs/aws-ubuntu-ec2-deployment-sop.md)。当前三台 EC2 架构的后端首次部署与无备份重装更新流程见 [`docs/aws-ubuntu-ec2-backend-deployment-and-update.md`](docs/aws-ubuntu-ec2-backend-deployment-and-update.md)。原有三服务器拓扑继续参见 [`docs/cloud-deployment-sop.md`](docs/cloud-deployment-sop.md)。
+现网使用前端、后端和数据库三台 EC2。两端从 `codex/original-attachment-security` 检出同一已测试的提交，先在独立目录构建。发布步骤和回退命令分别见[前端部署与更新](docs/frontend-ec2-first-deploy-and-update.md)和[后端部署与更新](docs/aws-ubuntu-ec2-backend-deployment-and-update.md)。
 
-部署到服务器或云主机后，先确认服务器上的 `backend/.env` 已配置生产数据库的 `DATABASE_URL`，然后在后端目录执行 Alembic 迁移：
+1. 核对原有域名、TLS 证书、目标组和 API 基线，预构建同源前端。保留现有 DNS、监听器、代理和安全策略。
+2. 按后端文档第 4 节在维护窗口内完成停写、备份、迁移和切换，检查 API 与独立审核进程。
+3. 按前端文档第 3–5 节补充静态资源、原子替换首页，保留旧资源。用原域名验证登录、流式聊天和附件审核。
+
+[单机部署示例](docs/aws-ubuntu-ec2-deployment-sop.md)和[通用三服务器示例](docs/cloud-deployment-sop.md)供其他环境参考。下列迁移命令适用于独立开发或测试环境。先确认 `backend/.env` 中的 `DATABASE_URL` 指向目标测试库。
 
 ```bash
 cd /path/to/Enterprise-AI-Security-Gateway-Dev/backend
@@ -373,7 +377,7 @@ uv run alembic upgrade head
 uv run alembic current
 ```
 
-当前迁移头为 `20260921_0003 (head)`。成功后重启后端；前端开发服务可自动加载界面变更，静态部署则需要重新构建并发布 `frontend/dist`。
+当前迁移头为 `20261022_0001 (head)`，包含用户审计及 PII 引擎元数据。迁移后重启后端。生产静态构建需将 `VITE_API_BASE_URL` 留空，由现有站点同源代理 `/api/`。
 
 ```powershell
 # 在 backend/ 下运行相关回归测试

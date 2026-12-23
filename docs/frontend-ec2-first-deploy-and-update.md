@@ -1,378 +1,337 @@
-# Frontend EC2 首次部署与后续更新 SOP
+# AWS 前端 EC2 部署与更新
 
-本文档记录 Enterprise AI Security Gateway 前端 EC2 的首次部署、后续版本更新，以及公网 IP HTTPS 证书的申请、自动续期和手动更新流程。
+> **已有用户在线时，只执行第 1–5 节。** 保留现有域名、证书、Nginx 站点、监听端口和站点根目录。先补齐新版静态资源，再原子替换 `index.html`。不停止或重载 Nginx、HAProxy，不变更 DNS、ALB、WAF、安全组或证书续期任务。第 6 节仅在需要回退时使用。附录仅供全新主机使用。
 
-本文档只适用于以下固定拓扑：
-
-| 项目 | 地址或值 |
+| 项目 | 本次操作的依据 |
 | --- | --- |
-| 公网访问地址 | `https://18.181.183.18` |
-| 前端 EC2 私网 IP | `10.0.0.20` |
-| 后端服务私网 IP | `10.0.0.40` |
-| 后端服务端口 | `8002` |
-| PostgreSQL 私网 IP | `10.0.0.60` |
-| Git 仓库 | `https://github.com/czyllqhome/Enterprise-AI-Security-Gateway-Dev.git` |
-| Git 分支 | `codex/original-attachment-security` |
-| 源码目录 | `/opt/enterprise-ai-security-gateway` |
-| 前端发布目录 | `/var/www/ai-gateway` |
-| 操作系统 | Ubuntu Server 24.04 LTS |
+| 生产入口 | 使用现有域名和 ALB 监听器已绑定的默认证书。下文的 `DOMAIN` 从现网读取，不含协议、端口或路径 |
+| 入口拓扑 | 东京 `ap-northeast-1`，ALB HTTPS 443 → 前端目标 HTTPS 443 → 现有站点与同源 API 代理 |
+| 已核对的 EC2 私网地址 | 前端 `10.0.0.20`，后端 `10.0.0.40`。API 端口 `8002` 和生效的代理配置在主机上复核 |
+| 现有站点根目录 | 以生效的 Nginx `root` 为准。本文命令适用于 `/var/www/ai-gateway` 实体目录 |
+| 部署分支 | [codex/original-attachment-security](https://github.com/czyllqhome/Enterprise-AI-Security-Gateway-Dev/tree/codex/original-attachment-security) |
+| 固定发布版本 | 前端和[后端](aws-ubuntu-ec2-backend-deployment-and-update.md)使用同一个已测试的 40 位 Git 提交 SHA |
+| 适用范围 | 通过现有运维通道登录 Ubuntu 前端 EC2，在 Bash 中操作。不要在后端、数据库或容器任务内执行这些命令 |
 
-公网只开放 TCP `443`。TCP `80`、`22`、`5173`、`8002` 和 `5432` 均不得向公网开放。服务器管理优先使用 AWS Systems Manager Session Manager。
+2026-12-23 在 AWS 控制台只读核对时，HTTPS 443 监听器将全部流量转发至一个目标组，组内唯一的前端目标为 `Healthy`。健康检查在流量端口请求 HTTPS `/`，期望返回 200。每次发布前重新核对这些条件。若证书或转发与预期不符，先查明原因，不通过本流程调整入口。
 
-> **重要：** 后续更新流程不会备份旧前端源码或旧静态文件。确认新版本能够构建后，将直接删除旧发布目录并部署新版本。证书、Nginx 配置、HAProxy 配置及 systemd 服务不会随前端版本更新而删除。
+本次通过测试的应用提交为 [`bdcbcf5d379ec9d06038f17e0895019289a4857d`](https://github.com/czyllqhome/Enterprise-AI-Security-Gateway-Dev/commit/bdcbcf5d379ec9d06038f17e0895019289a4857d)。后续更新使用当次已验证的提交。
 
-## 1. 部署架构
+**顺序**　先核对现网并构建候选版本，等同一提交的后端迁移完成、API 和附件 Worker 就绪，再切换前端。保持旧客户端可调用后端，特别是聊天流、附件进度和确认接口。若新后端不兼容已打开的旧页面，应安排维护窗口。前端静态文件切换不保证后端更新期间的请求连续性。
 
-```text
-Internet user
-    |
-    | HTTPS 18.181.183.18:443
-    v
-Frontend EC2 10.0.0.20
-    |
-    +-- HAProxy :443
-          |
-          +-- normal HTTPS ----------> Nginx 127.0.0.1:8444
-          |                                |
-          |                                +-- /         -> React static files
-          |                                +-- /api/*    -> 10.0.0.40:8002
-          |
-          +-- ACME TLS-ALPN-01 ------> lego 127.0.0.1:8443
+## 1. 记录线上基线
 
-Backend 10.0.0.40:8002
-    |
-    +-- PostgreSQL 10.0.0.60:5432
-```
-
-HAProxy 不终止普通用户的 TLS，而是把普通 TLS 流量转发给 Nginx。申请或续期证书时，HAProxy 根据 ALPN `acme-tls/1` 把验证流量转发给 lego，因此不需要开放公网 TCP `80`。
-
-## 2. AWS 上线前检查
-
-### 2.1 固定 Elastic IP
-
-确认 `18.181.183.18` 是 AWS 账号中已分配并关联到前端 EC2 主网卡、私网 IP `10.0.0.20` 的 Elastic IP。
-
-不要在确认最终 Elastic IP 之前申请证书。普通 EC2 自动分配的公网 IP 可能在停止和重新启动实例后改变，而 IP 证书只对证书中的固定 IP 有效。
-
-同时确认：
-
-- 前端 EC2 位于公有子网。
-- 公有子网路由表包含 `0.0.0.0/0 -> Internet Gateway`。
-- 后端和数据库使用私网地址通信，不需要公网 IP。
-
-### 2.2 Security Group
-
-建议使用安全组 ID 互相引用：
-
-| 安全组 | 入站规则 |
-| --- | --- |
-| 前端安全组 | TCP `443`，来源 `0.0.0.0/0` |
-| 后端安全组 | TCP `8002`，来源为前端安全组 |
-| 数据库安全组 | TCP `5432`，来源为后端安全组 |
-
-前端安全组不得添加以下公网入站规则：
-
-- TCP `80`
-- TCP `22`
-- TCP `5173`
-- TCP `8002`
-- TCP `5432`
-
-如果需要严格限制前端 EC2 的出站流量，至少允许：
-
-- TCP `8002` 到后端安全组。
-- TCP `443` 到外部软件源、GitHub、Let's Encrypt 和 AWS Systems Manager 服务。
-- 到 VPC DNS Resolver 的 DNS 流量。
-
-### 2.3 Session Manager
-
-给前端 EC2 绑定包含 `AmazonSSMManagedInstanceCore` 的 IAM Instance Profile，并确认 SSM Agent 正常运行。配置成功后不需要开放公网 SSH `22`。
-
-## 3. 首次部署
-
-### 3.1 检查系统
-
-登录前端 EC2 后执行：
+在有权访问生产入口的网络上检查域名、证书与当前页面，记录 UTC 时间及旧版脚本名称。`curl` 使用系统信任链，不加 `-k`。以下网络检查可在运维工作站上单独执行。
 
 ```bash
+set -euo pipefail
+read -r -p '输入已绑定证书的现有前端域名 ' DOMAIN </dev/tty
+[[ "$DOMAIN" =~ ^[A-Za-z0-9.-]+$ && "$DOMAIN" == *.* ]]
+SITE="https://$DOMAIN"
+date -u
+openssl s_client -connect "$DOMAIN:443" -servername "$DOMAIN" \
+  -verify_hostname "$DOMAIN" -verify_return_error </dev/null \
+  | openssl x509 -noout -issuer -dates -ext subjectAltName -fingerprint -sha256
+curl -fsS --max-time 20 "$SITE/login" | grep -E '/assets/.*\.(js|css)'
+curl -fsS --max-time 20 "$SITE/api/health" | jq -e '.status == "ok"'
+```
+
+在前端 EC2 查看当前配置和目录，不修改任何文件。若已有旧版 HAProxy 监听 443、转给本机 Nginx，保留现有转发和证书链路。若 ALB 注册了多个前端目标，先为每台准备相同构建产物，确保所有节点都能提供新旧资源，再逐台切换入口。
+
+```bash
+set -euo pipefail
+WEB_ROOT=/var/www/ai-gateway
+UPSTREAM=http://10.0.0.40:8002
+sudo nginx -t
+sudo nginx -T 2>&1 | grep -E '^[[:space:]]*(listen|server_name|root|location|proxy_pass|client_max_body_size|proxy_buffering)[[:space:]]'
+sudo ss -lntp | grep -E ':(443|8444)\b'
+sudo systemctl is-active nginx
+id ai-gateway
+sudo stat "$WEB_ROOT" "$WEB_ROOT/index.html" "$WEB_ROOT/assets"
+sudo test "$(sudo realpath -e "$WEB_ROOT")" = "$WEB_ROOT"
+sudo test -s "$WEB_ROOT/index.html"
+sudo test -d "$WEB_ROOT/assets"
+sudo test ! -L "$WEB_ROOT/index.html"
+sudo test ! -L "$WEB_ROOT/assets"
+df -h /var/lib/ai-gateway "$WEB_ROOT"
+curl -fsS --max-time 20 "$UPSTREAM/api/health" | jq -e '.status == "ok"'
+```
+
+- 确认站点 `root`、`/api/` 的 `proxy_pass` 与变量一致。若线上使用软链接、容器或其他目录，先按实际发布方式核对，不能直接套用下文的实体目录命令。只在受控终端查看配置，避免把内网地址或凭据复制到工单。
+- [目标组健康检查](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/target-group-health-checks.html)只覆盖已配置的探测路径。仍需检查 API、登录和附件审核。
+- 遇到公网 403，记录时间、请求路径和状态码，与 ALB 访问日志、WAF 终止规则和目标返回码核对。先恢复可验证的访问基线，不能据此认定后端故障，也不要为发布临时关闭 WAF。参见 [AWS 的 ALB 故障排查说明](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/load-balancer-troubleshooting.html)。
+
+## 2. 固定提交并独立构建
+
+以下命令在前端 EC2 的同一 Bash 会话中依次执行。准备好 `git`、`curl`、`jq`、`rsync`、`flock`、Node.js 及 npm。用与测试环境一致的 Node.js 版本，当前示例使用 24.x。若现网不具备构建条件，可在受控构建机完成本节，将校验后的 `dist` 与提交号一并交给前端，避免在在线主机改动系统软件。
+
+使用 GitHub 只读凭据管理器或预先配置的只读访问方式。不要在 URL、命令行、仓库或 `VITE_*` 变量中存放访问令牌、API Key 或其他密钥。
+
+```bash
+set -euo pipefail
+REPO=https://github.com/czyllqhome/Enterprise-AI-Security-Gateway-Dev.git
+BRANCH=codex/original-attachment-security
+read -r -p '输入与后端相同的 40 位发布提交 SHA ' RELEASE_SHA </dev/tty
+[[ "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+BUILD=$(sudo -u ai-gateway -H mktemp -d /var/lib/ai-gateway/frontend-build.XXXXXXXX)
+echo "BUILD=$BUILD"
+sudo -u ai-gateway -H git clone --single-branch --branch "$BRANCH" \
+  --no-checkout "$REPO" "$BUILD/repo"
+sudo -u ai-gateway -H git -C "$BUILD/repo" merge-base --is-ancestor \
+  "$RELEASE_SHA" "origin/$BRANCH"
+sudo -u ai-gateway -H git -C "$BUILD/repo" checkout --detach "$RELEASE_SHA"
+test "$(sudo -u ai-gateway -H git -C "$BUILD/repo" rev-parse HEAD)" = "$RELEASE_SHA"
+sudo -u ai-gateway -H git -C "$BUILD/repo" log -1 --format='%H %s'
+FRONTEND="$BUILD/repo/frontend"
+DIST="$FRONTEND/dist"
+```
+
+每次在新目录构建，原源码和站点继续工作。以上任一步失败就停止，核对分支、SHA 和仓库读取权限。禁止直接拉取变动中的分支最新版本替代已测试提交。
+
+`frontend/src/api/client.ts` 已给每个请求提供以 `/api/` 开头的路径。**`VITE_API_BASE_URL` 必须是空字符串**，填 `/api` 会重复拼接路径。把空值传入构建进程，避免开发机的环境变量覆盖文件。[Vite 环境变量优先级](https://vite.dev/guide/env-and-mode.html)
+
+```bash
+sudo -u ai-gateway -H bash -s -- "$FRONTEND" <<'BUILD_SCRIPT'
+set -euo pipefail
+cd "$1"
+node --version
+npm --version
+printf 'VITE_API_BASE_URL=\n' > .env.production
+export VITE_API_BASE_URL=''
+npm ci --include=dev
+npm test
+npm run build
+test -s dist/index.html
+test -d dist/assets
+grep -E '/assets/.*\.(js|css)' dist/index.html
+if grep -rEnl 'https?://(localhost|127\.0\.0\.1|10\.0\.0\.40):8002|/api/api/' dist; then
+  echo '发现开发地址或重复 API 前缀，停止发布。' >&2
+  exit 1
+fi
+BUILD_SCRIPT
+```
+
+构建包含 TypeScript 检查和 Vite 打包。隔离数据库联测由发布前测试环境执行，不要把测试账号或联测参数接到线上。记录 `BUILD` 和 `RELEASE_SHA`，不要把本机开发构建的 `dist` 或整份仓库复制进站点。
+
+## 3. 确认后端已就绪，备份入口并补齐资源
+
+核实后端发布记录的 SHA、数据库版本、API 和独立附件审核 Worker 状态。下面的检查还要求 `missing_scanners` 为空，避免宽松模式下带着缺失的扫描器上线。
+
+```bash
+curl -fsS --max-time 60 "$UPSTREAM/api/health/ready" \
+  | jq -e '.status == "ready" and .ready == true and .missing_scanners == []'
+sudo test -s "$DIST/index.html"
+test "$(sudo -u ai-gateway -H git -C "$BUILD/repo" rev-parse HEAD)" = "$RELEASE_SHA"
+echo "$RELEASE_SHA"
+```
+
+下列命令仅处理当前 Vite 生成的 `index.html` 与 `assets/`。不覆盖同名不同内容的文件，不清理旧资源。将打印的 `BACKUP` 路径与发布 SHA 记录在变更单中。**检查命令失败时不要继续切换。**
+
+```bash
+BACKUP=$(sudo mktemp -d /var/backups/ai-gateway-frontend.XXXXXXXX)
+echo "BACKUP=$BACKUP"
+sudo bash -s -- "$WEB_ROOT" "$DIST" "$BACKUP" "$RELEASE_SHA" <<'PREPARE'
+set -euo pipefail
+web=$1 dist=$2 backup=$3 sha=$4
+test "$web" = /var/www/ai-gateway
+test "$(realpath -e "$web")" = "$web"
+test -d "$web/assets" && test ! -L "$web/assets" || exit 1
+test -s "$web/index.html" && test ! -L "$web/index.html" || exit 1
+test -s "$dist/index.html"
+test -d "$dist/assets"
+test -z "$(find "$dist" -mindepth 1 -maxdepth 1 ! -name assets ! -name index.html -print -quit)"
+test -z "$(find "$dist" ! -type d ! -type f -print -quit)"
+test -z "$(find "$web/assets" -type l -print -quit)"
+exec 9>/run/lock/ai-gateway-frontend.lock
+flock -n 9
+cp -p "$web/index.html" "$backup/index.html"
+cp "$dist/index.html" "$backup/candidate.html"
+printf '%s\n' "$sha" > "$backup/release-sha"
+umask 022
+rsync -r --chmod=D755,F644 --ignore-existing \
+  "$dist/assets/" "$web/assets/"
+while IFS= read -r -d '' file; do
+  cmp "$file" "$web/assets/${file#"$dist/assets/"}"
+done < <(find "$dist/assets" -type f -print0)
+grep -E '/assets/.*\.(js|css)' "$backup/candidate.html"
+PREPARE
+```
+
+旧页面仍可按旧文件名获取资源。即使更新失败，也不要执行 `rsync --delete`、递归删除或替换整个站点目录。保留旧版哈希文件直至回退期和存量会话结束，再单独评估清理。
+
+## 4. 原子切换首页
+
+确认所有目标节点已具备相同的新旧资源。用站点内的临时文件和同目录重命名切换，避免用户读到不完整的 HTML。命令会检查备份后首页是否被其他发布改动。若已改变，重新核对线上版本，不要跳过检查。
+
+```bash
+sudo bash -s -- "$WEB_ROOT" "$BACKUP" "$RELEASE_SHA" <<'SWITCH'
+set -euo pipefail
+web=$1 backup=$2 sha=$3
+test "$web" = /var/www/ai-gateway
+test "$(realpath -e "$web")" = "$web"
+test ! -L "$web/index.html"
+test "$(cat "$backup/release-sha")" = "$sha"
+exec 9>/run/lock/ai-gateway-frontend.lock
+flock -n 9
+cmp "$web/index.html" "$backup/index.html"
+tmp=$(mktemp "$web/.index.XXXXXXXX")
+install -o root -g root -m 0644 "$backup/candidate.html" "$tmp"
+mv -Tf "$tmp" "$web/index.html"
+cmp "$web/index.html" "$backup/candidate.html"
+sha256sum "$web/index.html"
+SWITCH
+```
+
+这一步无需重载或重启服务。不修改已登录用户的浏览器存储，也不要要求所有用户清理缓存。若原站点配置了 HTML 缓存，按既有缓存策略验证新页面是否可见。
+
+## 5. 验收
+
+### 5.1 域名、静态资源与同源 API
+
+从获准的网络运行，重复第 1 节的证书检查，对照上线前记录。确认页面摘要与第 4 节一致。若有多个目标，逐台核对本机文件摘要，并确认目标组中的各目标仍正常。
+
+```bash
+set -euo pipefail
+SITE="https://${DOMAIN:?先在本终端执行第 1 节域名和证书检查}"
+curl -fsS --max-time 20 "$SITE/login" | sha256sum
+curl -fsS --max-time 20 "$SITE/admin/scanners" | sha256sum
+curl -fsS --max-time 20 "$SITE/login" \
+  | grep -oE '/assets/[a-zA-Z0-9_./-]+\.(js|css)' \
+  | while read -r asset; do
+      curl -fsS --max-time 30 -o /dev/null -w '%{http_code} %{content_type} %{url_effective}\n' "$SITE$asset"
+    done
+curl -fsS --max-time 20 "$SITE/api/health" | jq -e '.status == "ok"'
+curl -fsS --max-time 60 "$SITE/api/health/ready" \
+  | jq -e '.status == "ready" and .ready == true and .missing_scanners == []'
+```
+
+确认 JS、CSS 返回 200 和对应类型，不能是回退的 HTML。使用第 1 节记录的旧脚本路径验证旧链接仍可访问。若公网策略限制就绪接口，按第 3 节在内网验证就绪状态，并按批准的策略核对入口响应。无需开放新的公网路径。
+
+### 5.2 浏览器与实际附件
+
+1. 保留一个更新前已登录的测试标签页，确认会话、历史和旧资源可用。另开新窗口访问 `/login`，验证既有登录方式。使用 Microsoft 登录时，确认现有 `/auth/microsoft/callback` 正常。直接刷新 `/app/chat`、`/admin/scanners` 不应返回 404。
+2. 用测试账号发一条无敏感内容的消息。开发者工具中登录、预检和 `/api/chat/confirm/stream` 都应使用浏览器地址栏中的 HTTPS 域名及 `/api/` 路径。检查流式回复逐步显示，不能直连后端内网、`localhost` 或开发端口。
+3. 管理员只读核对「模型与密钥」「检测规则」中已批准的配置。检查企业微调模型、规则分页与搜索、Demo 管理员可见范围。不要为验收更改正式用户的规则、模型或密钥。
+4. 上传一张不含个人信息的普通测试图，观察 `POST /api/file-review/files/upload?compact=true`、进度和最终详情。确认 Worker 能读到文件并完成审核。上传响应成功只表示已接收。
+5. 若已批准的图像策略采用「OCR 与多模态图像识别」、百炼 `qwen3.8-flash` 和商务敏感「高 · 拦截所有命中」，再上传一张**全虚构的内部报价单**。在审核详情及审计记录核对模型、`BUSINESS` 类别、置信度与拦截结果，并确认无法发送到聊天模型。若仅命中本地关键词或 PII，单独记录，不能算作多模态识别通过。如果线上仍沿用旧 OCR 策略，在隔离环境验证多模态，不直接切换线上策略。
+
+保存测试时间、版本、附件编号和结论。测试可能产生模型调用费用与审计记录，禁止使用真实客户报价、个人信息或真实密钥作为样本。
+
+### 5.3 故障定位
+
+| 现象 | 优先核对 |
+| --- | --- |
+| 首页或接口 403 | 先区分 WAF 拒绝、ALB 固定响应和目标返回码。记录是否到达 Nginx，不要修改域名或证书 |
+| 资源 404、页面空白、旧标签失效 | 确认各节点的 `index.html` 指向已存在的哈希文件，旧资源仍保留，静态文件未落入 SPA 回退 |
+| 请求指向本机或出现 `/api/api/` | 按第 2 节留空 `VITE_API_BASE_URL` 后重建。修改构建后的环境变量不会更新 JS |
+| 502、503、流式卡住 | 核对代理上游、`/api/health/ready` 和缺失扫描器，确认流式接口缓冲与各层空闲超时。单独安排配置变更 |
+| 413、上传后一直等待 | 核对当前 Nginx 请求体限制、WAF 记录、后端 `FILE_REVIEW_MAX_UPLOAD_MB`、Worker 状态与共享上传目录。区分请求被拒与已入队未处理 |
+
+## 6. 必要时回退前端
+
+仅当确认上一版兼容现有后端时，恢复保存的旧入口。若发现后端不兼容或迁移问题，与后端值班人员按[后端更新文档](aws-ubuntu-ec2-backend-deployment-and-update.md)协调。前端回退不会恢复数据库、模型配置或已经提交的审核任务。
+
+从变更单取得本次 `BACKUP` 路径。命令核对当前页面仍是本次发布版本，防止覆盖后续发布。每个已切换的节点使用各自的备份。
+
+```bash
+set -euo pipefail
+read -r -p '输入本次发布记录的 BACKUP 路径 ' BACKUP </dev/tty
+[[ "$BACKUP" =~ ^/var/backups/ai-gateway-frontend\.[a-zA-Z0-9]{8}$ ]]
+sudo bash -s -- "$BACKUP" <<'ROLLBACK'
+set -euo pipefail
+web=/var/www/ai-gateway
+backup=$1
+test "$(realpath -e "$web")" = "$web"
+test "$(realpath -e "$backup")" = "$backup"
+test ! -L "$web/index.html"
+test -s "$backup/index.html"
+exec 9>/run/lock/ai-gateway-frontend.lock
+flock -n 9
+cmp "$web/index.html" "$backup/candidate.html"
+tmp=$(mktemp "$web/.index.XXXXXXXX")
+install -o root -g root -m 0644 "$backup/index.html" "$tmp"
+mv -Tf "$tmp" "$web/index.html"
+cmp "$web/index.html" "$backup/index.html"
+sha256sum "$web/index.html"
+ROLLBACK
+```
+
+保留新旧两套哈希资源。按第 5 节重新检查旧页面摘要、已登录会话、同源 API、聊天和上传。
+
+---
+
+## 附录　全新前端 EC2 首次部署
+
+**已有站点完全跳过本附录。** 本节仅适用于新建、尚未承载用户流量的 Ubuntu 24.04 主机，示例为 ALB HTTPS 443 直接连接新机的 Nginx HTTPS 443。已有 IP 证书、HAProxy、反向代理或托管站点的机器不得覆盖配置。ALB 的域名证书和目标机的 TLS 凭据分别由现有运维流程管理。
+
+### A. 准备主机
+
+核对目标组、私网地址、健康探测、会话管理与软件源。只允许前端目标接收来自 ALB 安全组的业务和探测流量，后端 8002 仅向前端安全组开放。前端无需访问 PostgreSQL 或对公网开放 Vite。参见 [AWS ALB 安全组配置](https://docs.aws.amazon.com/elasticloadbalancing/latest/application/load-balancer-update-security-groups.html)。
+
+```bash
+set -euo pipefail
 cat /etc/os-release
 uname -m
 df -h
 free -h
+sudo apt-get update
+sudo apt-get install -y ca-certificates curl git jq nginx openssl rsync util-linux
+if ! id ai-gateway >/dev/null 2>&1; then
+  sudo useradd --system --create-home --home-dir /var/lib/ai-gateway \
+    --shell /usr/sbin/nologin ai-gateway
+fi
+sudo -u ai-gateway -H test -w /var/lib/ai-gateway
 ```
 
-本文命令按 Ubuntu Server 24.04 LTS 编写。执行 lego 下载命令前必须确认 `uname -m`：
-
-- `x86_64` 使用 `linux_amd64`。
-- `aarch64` 使用 `linux_arm64`，并相应修改下载文件名。
-
-### 3.2 安装系统软件
+从组织批准的软件源安装与测试环境相同的 Node.js 和 npm，确认 `sudo -u ai-gateway -H node --version` 与 `sudo -u ai-gateway -H npm --version` 可用。按第 2 节在同一会话克隆及构建。仅在下面检查确认站点目录完全不存在时初始化。
 
 ```bash
-sudo apt update
-sudo DEBIAN_FRONTEND=noninteractive apt upgrade -y
-sudo DEBIAN_FRONTEND=noninteractive apt install -y \
-  ca-certificates \
-  curl \
-  git \
-  gnupg \
-  haproxy \
-  jq \
-  nginx \
-  openssl \
-  rsync
+WEB_ROOT=/var/www/ai-gateway
+UPSTREAM=http://10.0.0.40:8002
+sudo test ! -e "$WEB_ROOT"
+sudo test ! -L "$WEB_ROOT"
+sudo test -s "$DIST/index.html"
+sudo install -d -o root -g root -m 0755 "$WEB_ROOT"
+sudo rsync -a --chown=root:root --chmod=D755,F644 "$DIST/assets/" "$WEB_ROOT/assets/"
+sudo install -o root -g root -m 0644 "$DIST/index.html" "$WEB_ROOT/index.html"
+sha256sum "$WEB_ROOT/index.html"
 ```
 
-通过 NodeSource 安装 Node.js 20：
+### B. 新主机的 Nginx 示例
 
-```bash
-curl -fsSL https://deb.nodesource.com/setup_20.x -o /tmp/nodesource_setup.sh
-sudo -E bash /tmp/nodesource_setup.sh
-rm /tmp/nodesource_setup.sh
-sudo apt install -y nodejs
-
-node --version
-npm --version
-```
-
-Node.js 应显示 `v20.x`，或者项目已经验证过的更高兼容版本。
-
-### 3.3 创建专用用户
-
-```bash
-sudo useradd \
-  --system \
-  --create-home \
-  --home-dir /var/lib/ai-gateway \
-  --shell /usr/sbin/nologin \
-  ai-gateway
-
-id ai-gateway
-```
-
-如果提示用户已经存在，使用 `id ai-gateway` 核实即可，不要重复创建。
-
-准备源码目录：
-
-```bash
-sudo install \
-  -d \
-  -o ai-gateway \
-  -g ai-gateway \
-  -m 0755 \
-  /opt/enterprise-ai-security-gateway
-```
-
-### 3.4 Clone 指定分支
-
-目标目录必须为空。首次部署执行：
-
-```bash
-sudo -u ai-gateway -H git clone \
-  --branch codex/original-attachment-security \
-  --single-branch \
-  https://github.com/czyllqhome/Enterprise-AI-Security-Gateway-Dev.git \
-  /opt/enterprise-ai-security-gateway
-```
-
-验证：
-
-```bash
-sudo -u ai-gateway -H \
-  git -C /opt/enterprise-ai-security-gateway status -sb
-
-sudo -u ai-gateway -H \
-  git -C /opt/enterprise-ai-security-gateway branch --show-current
-
-sudo -u ai-gateway -H \
-  git -C /opt/enterprise-ai-security-gateway log -1 --oneline
-```
-
-分支必须显示：
-
-```text
-codex/original-attachment-security
-```
-
-### 3.5 配置前端生产环境
-
-项目仓库中的开发环境配置可能指向 `http://127.0.0.1:8002`。生产构建必须使用同源 `/api`，不能把后端私网 IP 或 HTTP 地址打包进浏览器代码。
-
-```bash
-printf 'VITE_API_BASE_URL=\n' | \
-  sudo -u ai-gateway tee \
-  /opt/enterprise-ai-security-gateway/frontend/.env.production \
-  > /dev/null
-
-sudo -u ai-gateway -H cat \
-  /opt/enterprise-ai-security-gateway/frontend/.env.production
-```
-
-输出必须是 `VITE_API_BASE_URL=`，等号后没有地址。
-
-### 3.6 构建前端
-
-```bash
-cd /opt/enterprise-ai-security-gateway/frontend
-sudo -u ai-gateway -H npm ci
-sudo -u ai-gateway -H npm run build
-
-test -f /opt/enterprise-ai-security-gateway/frontend/dist/index.html
-```
-
-只有最后一条命令成功后才能继续发布。
-
-### 3.7 发布前端静态文件
-
-```bash
-sudo install -d -m 0755 /var/www/ai-gateway
-sudo rsync -a --delete \
-  /opt/enterprise-ai-security-gateway/frontend/dist/ \
-  /var/www/ai-gateway/
-sudo chown -R root:root /var/www/ai-gateway
-
-test -f /var/www/ai-gateway/index.html
-```
-
-### 3.8 安装 lego
-
-IP 地址证书必须使用 Let's Encrypt 的 `shortlived` profile。证书有效期约 6 天，因此必须启用自动续期。
-
-下面以 lego `v5.3.1`、Ubuntu x86_64 为例：
-
-```bash
-cd /tmp
-curl -fLO https://github.com/go-acme/lego/releases/download/v5.3.1/lego_v5.3.1_linux_amd64.tar.gz
-curl -fLO https://github.com/go-acme/lego/releases/download/v5.3.1/lego_5.3.1_checksums.txt
-
-grep 'lego_v5.3.1_linux_amd64.tar.gz' lego_5.3.1_checksums.txt | sha256sum -c -
-tar -xzf lego_v5.3.1_linux_amd64.tar.gz lego
-sudo install -o root -g root -m 0755 lego /usr/local/bin/lego
-
-/usr/local/bin/lego --version
-```
-
-如果服务器是 ARM64，下载并校验 `lego_v5.3.1_linux_arm64.tar.gz`。未来如果升级 lego，应从官方 release 页面选择最新稳定版本并校验官方 checksum。
-
-### 3.9 首次申请 HTTPS IP 证书
-
-确认前端安全组已经允许公网 TCP `443`，并停止可能占用该端口的服务：
-
-```bash
-sudo systemctl stop haproxy nginx
-sudo install -d -o root -g root -m 0700 /var/lib/lego
-sudo install -d -o root -g root -m 0700 /var/lib/lego-staging
-```
-
-先申请不受信任的 staging 证书，验证网络和 TLS-ALPN-01 流程：
-
-```bash
-sudo /usr/local/bin/lego run \
-  --server letsencrypt-staging \
-  --email <YOUR_REAL_EMAIL> \
-  --accept-tos \
-  --path /var/lib/lego-staging \
-  --domains 18.181.183.18 \
-  --profile shortlived \
-  --tls
-```
-
-将 `<YOUR_REAL_EMAIL>` 替换为真实运维邮箱。staging 成功后申请正式证书：
-
-```bash
-sudo /usr/local/bin/lego run \
-  --server letsencrypt \
-  --email <YOUR_REAL_EMAIL> \
-  --accept-tos \
-  --path /var/lib/lego \
-  --domains 18.181.183.18 \
-  --profile shortlived \
-  --tls
-```
-
-验证证书文件：
-
-```bash
-sudo test -s /var/lib/lego/certificates/18.181.183.18.crt
-sudo test -s /var/lib/lego/certificates/18.181.183.18.key
-
-sudo openssl x509 \
-  -in /var/lib/lego/certificates/18.181.183.18.crt \
-  -noout -dates -ext subjectAltName
-```
-
-`subjectAltName` 必须包含：
-
-```text
-IP Address:18.181.183.18
-```
-
-### 3.10 配置 Nginx
-
-创建 `/etc/nginx/sites-available/ai-gateway`：
+仅为全新主机创建 `/etc/nginx/sites-available/ai-gateway`。先按受控流程为目标机提供 TLS 证书及私钥，将示例路径、域名和私网地址替换为已核实值。不要将私钥放在仓库或站点目录。若另有默认 443 站点，停止并按实际拓扑审核配置。
 
 ```nginx
 server {
-    listen 127.0.0.1:8444 ssl http2 proxy_protocol;
-    server_name 18.181.183.18;
-
-    set_real_ip_from 127.0.0.1;
-    real_ip_header proxy_protocol;
-
-    ssl_certificate     /var/lib/lego/certificates/18.181.183.18.crt;
-    ssl_certificate_key /var/lib/lego/certificates/18.181.183.18.key;
+    listen 443 ssl default_server;
+    server_name gateway.example.com;
+    ssl_certificate     /etc/nginx/tls/target-fullchain.pem;
+    ssl_certificate_key /etc/nginx/tls/target-key.pem;
     ssl_protocols TLSv1.2 TLSv1.3;
-    ssl_session_cache shared:SSL:10m;
-    ssl_session_timeout 1d;
-
-    client_max_body_size 25m;
-
-    add_header X-Content-Type-Options nosniff always;
-    add_header X-Frame-Options DENY always;
-    add_header Referrer-Policy same-origin always;
 
     root /var/www/ai-gateway;
     index index.html;
+    client_max_body_size 25m;
 
     location /api/ {
         proxy_pass http://10.0.0.40:8002;
         proxy_http_version 1.1;
-
         proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto https;
-
         proxy_connect_timeout 30s;
         proxy_send_timeout 600s;
         proxy_read_timeout 600s;
-
-        # 聊天接口使用 NDJSON 流式输出，不能由 Nginx 聚合缓冲。
         proxy_buffering off;
         proxy_cache off;
-        add_header X-Accel-Buffering no;
-    }
-
-    location = /docs {
-        proxy_pass http://10.0.0.40:8002/docs;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto https;
-    }
-
-    location = /openapi.json {
-        proxy_pass http://10.0.0.40:8002/openapi.json;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto https;
     }
 
     location /assets/ {
         try_files $uri =404;
-        expires 1y;
-        add_header Cache-Control "public, immutable";
+        add_header Cache-Control "public, max-age=31536000, immutable";
+    }
+
+    location = /index.html {
+        add_header Cache-Control "no-cache";
     }
 
     location / {
@@ -381,586 +340,18 @@ server {
 }
 ```
 
-启用配置：
+`proxy_pass` 不带末尾斜杠，保留 `/api/`。`25m` 为后端默认 20 MB 单文件加上 multipart 余量的示例值。根据已批准的请求大小核对各层限制。`default_server` 用于接收以目标私网地址作为 Host 的根路径探测。启用前再次确认这是未上线的新机。
 
 ```bash
-sudo rm -f /etc/nginx/sites-enabled/default
-sudo ln -sfn \
-  /etc/nginx/sites-available/ai-gateway \
-  /etc/nginx/sites-enabled/ai-gateway
-
+sudo test ! -e /etc/nginx/sites-enabled/ai-gateway
+sudo ln -s /etc/nginx/sites-available/ai-gateway /etc/nginx/sites-enabled/ai-gateway
 sudo nginx -t
-```
-
-### 3.11 配置 HAProxy
-
-编辑 `/etc/haproxy/haproxy.cfg`：
-
-```haproxy
-global
-    log /dev/log local0
-    user haproxy
-    group haproxy
-    daemon
-
-defaults
-    log global
-    mode tcp
-    option tcplog
-    timeout connect 5s
-    timeout client 10m
-    timeout server 10m
-
-frontend public_https
-    bind *:443
-
-    tcp-request inspect-delay 5s
-    tcp-request content accept if { req.ssl_hello_type 1 }
-
-    acl acme_validation req.ssl_alpn -m sub acme-tls/1
-    use_backend lego_acme if acme_validation
-    default_backend nginx_https
-
-backend lego_acme
-    server lego 127.0.0.1:8443
-
-backend nginx_https
-    server nginx 127.0.0.1:8444 send-proxy-v2
-```
-
-检查配置并启动：
-
-```bash
-sudo nginx -t
-sudo haproxy -c -f /etc/haproxy/haproxy.cfg
-
-sudo systemctl enable nginx haproxy
-sudo systemctl restart nginx
-sudo systemctl restart haproxy
-
-sudo systemctl status nginx haproxy --no-pager
-sudo ss -lntp
-```
-
-预期监听关系：
-
-- HAProxy：`0.0.0.0:443`
-- Nginx：`127.0.0.1:8444`
-- lego：只在证书申请或续期期间临时监听 `127.0.0.1:8443`
-
-### 3.12 配置 HTTPS 证书自动续期
-
-创建 `/etc/systemd/system/lego-renew.service`，将邮箱替换为真实值：
-
-```ini
-[Unit]
-Description=Renew Let's Encrypt IP certificate for 18.181.183.18
-After=network-online.target haproxy.service nginx.service
-Wants=network-online.target
-Requires=haproxy.service nginx.service
-
-[Service]
-Type=oneshot
-ExecStart=/usr/local/bin/lego run --server letsencrypt --email <YOUR_REAL_EMAIL> --accept-tos --path /var/lib/lego --domains 18.181.183.18 --profile shortlived --tls --tls.address 127.0.0.1:8443
-ExecStartPost=/bin/systemctl reload nginx
-```
-
-创建 `/etc/systemd/system/lego-renew.timer`：
-
-```ini
-[Unit]
-Description=Check Let's Encrypt IP certificate twice daily
-
-[Timer]
-OnCalendar=*-*-* 03,15:17:00
-RandomizedDelaySec=30m
-Persistent=true
-
-[Install]
-WantedBy=timers.target
-```
-
-加载并启用：
-
-```bash
-sudo systemctl daemon-reload
-sudo systemctl enable --now lego-renew.timer
-sudo systemctl list-timers lego-renew.timer
-```
-
-手动运行一次服务，确认命令和权限没有错误。证书未进入续期窗口时，lego 会正常结束而不会签发新证书：
-
-```bash
-sudo systemctl start lego-renew.service
-sudo systemctl status lego-renew.service --no-pager
-sudo journalctl -u lego-renew.service -n 100 --no-pager
-```
-
-### 3.13 后端连通性要求
-
-前端 EC2 必须能够访问：
-
-```bash
-curl --fail http://10.0.0.40:8002/api/health
-```
-
-后端必须监听 `10.0.0.40:8002` 或 `0.0.0.0:8002`，不能只监听 `127.0.0.1`。
-
-后端 `backend/.env` 建议包含：
-
-```dotenv
-APP_ENV=production
-APP_HOST=0.0.0.0
-APP_PORT=8002
-CORS_ORIGINS=https://18.181.183.18
-DATABASE_URL=postgresql+psycopg://ai_guard_user:<STRONG_PASSWORD>@10.0.0.60:5432/ai_guard
-```
-
-浏览器实际使用同源 `/api`，不会直接访问 `10.0.0.40:8002`。
-
-## 4. 首次部署验收
-
-### 4.1 本机检查
-
-```bash
-sudo nginx -t
-sudo haproxy -c -f /etc/haproxy/haproxy.cfg
-sudo systemctl is-active nginx haproxy
-sudo systemctl list-timers lego-renew.timer
-sudo ss -lntp
-curl --fail http://10.0.0.40:8002/api/health
-```
-
-### 4.2 公网检查
-
-从前端 EC2 以外的电脑执行：
-
-```bash
-curl --fail --show-error https://18.181.183.18/api/health
-curl -I https://18.181.183.18/login
-```
-
-检查 TLS 信任链：
-
-```bash
-openssl s_client \
-  -connect 18.181.183.18:443 \
-  -verify_return_error \
-  </dev/null
-```
-
-检查证书 IP SAN 和有效期：
-
-```bash
-openssl s_client \
-  -connect 18.181.183.18:443 \
-  </dev/null 2>/dev/null |
-openssl x509 -noout -dates -ext subjectAltName
-```
-
-浏览器依次检查：
-
-```text
-https://18.181.183.18/login
-https://18.181.183.18/app/chat
-https://18.181.183.18/admin
-```
-
-验收要求：
-
-1. 浏览器不显示证书警告。
-2. `/login` 可以加载。
-3. 刷新 React 子路由不会返回 Nginx 404。
-4. 登录请求访问 `https://18.181.183.18/api/...`。
-5. 浏览器中不得出现对 `127.0.0.1:8002` 或 `10.0.0.40:8002` 的直接请求。
-6. 聊天流式响应可以持续输出。
-7. 公网端口扫描只能看到 TCP `443`。
-
-## 5. 后续版本更新流程（不备份旧前端）
-
-本节用于未来更新前端。该流程具有以下行为：
-
-- 不执行旧源码备份。
-- 不执行旧 `dist` 备份。
-- 删除并重新 Clone `/opt/enterprise-ai-security-gateway`。
-- 新版本构建成功后，删除并重新部署 `/var/www/ai-gateway`。
-- 不删除 `/var/lib/lego`、`/etc/nginx`、`/etc/haproxy` 或 systemd 服务文件。
-- Nginx 在下载和构建期间继续提供旧版本；替换发布目录时会有很短的切换窗口。
-
-### 5.1 更新前检查
-
-```bash
-sudo systemctl is-active nginx haproxy
-curl --fail http://10.0.0.40:8002/api/health
-curl --fail https://18.181.183.18/api/health
-```
-
-确认固定目标路径，避免误删：
-
-```bash
-sudo test -d /opt/enterprise-ai-security-gateway/frontend
-sudo test -f /var/www/ai-gateway/index.html
-```
-
-如果任一检查失败，先人工核对实际目录，不要修改删除命令中的路径，也不要对 `/opt`、`/var/www` 或根目录执行递归删除。
-
-### 5.2 删除旧源码并重新 Clone
-
-以下删除不可恢复，并且不会创建备份：
-
-```bash
-sudo rm -rf -- /opt/enterprise-ai-security-gateway
-
-sudo install \
-  -d \
-  -o ai-gateway \
-  -g ai-gateway \
-  -m 0755 \
-  /opt/enterprise-ai-security-gateway
-
-sudo -u ai-gateway -H git clone \
-  --branch codex/original-attachment-security \
-  --single-branch \
-  https://github.com/czyllqhome/Enterprise-AI-Security-Gateway-Dev.git \
-  /opt/enterprise-ai-security-gateway
-```
-
-验证分支和新提交：
-
-```bash
-sudo -u ai-gateway -H \
-  git -C /opt/enterprise-ai-security-gateway status -sb
-
-sudo -u ai-gateway -H \
-  git -C /opt/enterprise-ai-security-gateway branch --show-current
-
-sudo -u ai-gateway -H \
-  git -C /opt/enterprise-ai-security-gateway log -1 --oneline
-```
-
-分支必须显示：
-
-```text
-codex/original-attachment-security
-```
-
-建议把 `git log -1 --oneline` 的输出记录到变更单，以便确认实际上线的提交。
-
-### 5.3 重新创建生产环境配置
-
-重新 Clone 后，`.env.production` 需要重新创建：
-
-```bash
-printf 'VITE_API_BASE_URL=\n' | \
-  sudo -u ai-gateway tee \
-  /opt/enterprise-ai-security-gateway/frontend/.env.production \
-  > /dev/null
-```
-
-确认没有打包本地开发地址：
-
-```bash
-grep '^VITE_API_BASE_URL=' \
-  /opt/enterprise-ai-security-gateway/frontend/.env.production
-```
-
-### 5.4 安装依赖并构建新版本
-
-```bash
-cd /opt/enterprise-ai-security-gateway/frontend
-sudo -u ai-gateway -H npm ci
-sudo -u ai-gateway -H npm run build
-
-test -f /opt/enterprise-ai-security-gateway/frontend/dist/index.html
-```
-
-如果构建失败，停止更新。此时旧发布目录仍然存在，Nginx 仍可以继续提供旧前端。
-
-### 5.5 删除旧发布目录并部署新版本
-
-只有新版本构建成功后才执行本节。以下操作不会备份旧前端：
-
-```bash
-sudo rm -rf -- /var/www/ai-gateway
-sudo install -d -m 0755 /var/www/ai-gateway
-
-sudo rsync -a --delete \
-  /opt/enterprise-ai-security-gateway/frontend/dist/ \
-  /var/www/ai-gateway/
-
-sudo chown -R root:root /var/www/ai-gateway
-test -f /var/www/ai-gateway/index.html
-```
-
-静态文件本身不要求重载 Nginx，但仍应检查配置并执行平滑重载：
-
-```bash
-sudo nginx -t
+sudo systemctl enable --now nginx
 sudo systemctl reload nginx
+sudo systemctl is-active nginx
+curl -fsS --max-time 20 "$UPSTREAM/api/health" | jq -e '.status == "ok"'
+curl -fsS --max-time 60 "$UPSTREAM/api/health/ready" \
+  | jq -e '.ready == true and .missing_scanners == []'
 ```
 
-### 5.6 更新后验证
-
-```bash
-sudo -u ai-gateway -H \
-  git -C /opt/enterprise-ai-security-gateway log -1 --oneline
-
-curl --fail https://18.181.183.18/api/health
-curl -I https://18.181.183.18/login
-
-sudo systemctl is-active nginx haproxy
-sudo journalctl -u nginx -n 50 --no-pager
-sudo journalctl -u haproxy -n 50 --no-pager
-```
-
-在浏览器中进行强制刷新，并至少检查登录、管理员页面、聊天和文件上传。
-
-因为没有旧版本备份，本流程不能通过本机目录恢复旧版本。如果必须回退，应从 GitHub 重新 Clone 已知正常的提交或标签，再重新构建和部署。
-
-## 6. HTTPS 证书日常更新
-
-### 6.1 自动续期检查
-
-IP 地址证书有效期约 6 天。至少每天检查一次 timer 和最近续期日志：
-
-```bash
-sudo systemctl list-timers lego-renew.timer
-sudo systemctl status lego-renew.timer --no-pager
-sudo journalctl -u lego-renew.service -n 100 --no-pager
-```
-
-检查当前证书到期时间：
-
-```bash
-sudo openssl x509 \
-  -in /var/lib/lego/certificates/18.181.183.18.crt \
-  -noout -dates -ext subjectAltName
-```
-
-同时建议配置外部 HTTPS 监控或 CloudWatch 告警。证书只剩 48 小时仍未续期时，应立即人工处理。
-
-### 6.2 手动执行正常续期
-
-HAProxy 和 Nginx 保持运行，执行：
-
-```bash
-sudo /usr/local/bin/lego run \
-  --server letsencrypt \
-  --email <YOUR_REAL_EMAIL> \
-  --accept-tos \
-  --path /var/lib/lego \
-  --domains 18.181.183.18 \
-  --profile shortlived \
-  --tls \
-  --tls.address 127.0.0.1:8443
-
-sudo nginx -t
-sudo systemctl reload nginx
-```
-
-普通续期只会在 lego 判断证书进入续期窗口后签发新证书。
-
-续期后检查：
-
-```bash
-sudo openssl x509 \
-  -in /var/lib/lego/certificates/18.181.183.18.crt \
-  -noout -dates -ext subjectAltName
-
-openssl s_client \
-  -connect 18.181.183.18:443 \
-  -verify_return_error \
-  </dev/null
-```
-
-### 6.3 自动续期失败排查
-
-按顺序检查：
-
-```bash
-sudo journalctl -u lego-renew.service -n 200 --no-pager
-sudo systemctl status haproxy nginx --no-pager
-sudo haproxy -c -f /etc/haproxy/haproxy.cfg
-sudo nginx -t
-sudo ss -lntp | grep -E ':443|:8443|:8444'
-```
-
-重点确认：
-
-1. Elastic IP 仍然是 `18.181.183.18`。
-2. 公网 TCP `443` 能够到达 HAProxy。
-3. HAProxy 的 `acme-tls/1` 流量仍转发到 `127.0.0.1:8443`。
-4. 续期过程中没有其他程序占用 `127.0.0.1:8443`。
-5. 前端 EC2 可以通过 TCP `443` 访问 Let's Encrypt API。
-6. `/var/lib/lego` 未被删除，lego 账号和证书状态仍存在。
-
-### 6.4 紧急直接续期
-
-只有 HAProxy 分流续期持续失败、且证书即将过期时才使用本节。操作期间公网 HTTPS 会短暂中断。
-
-先检查 443 的准确占用者：
-
-```bash
-sudo ss -lntp | grep ':443'
-sudo systemctl status haproxy --no-pager
-```
-
-停止 HAProxy，让 lego 直接监听公网 443 并强制进入续期范围：
-
-```bash
-sudo systemctl stop haproxy
-
-sudo /usr/local/bin/lego run \
-  --server letsencrypt \
-  --email <YOUR_REAL_EMAIL> \
-  --accept-tos \
-  --path /var/lib/lego \
-  --domains 18.181.183.18 \
-  --profile shortlived \
-  --tls \
-  --tls.address :443 \
-  --renew-days 7
-
-sudo systemctl start haproxy
-sudo nginx -t
-sudo systemctl reload nginx
-```
-
-无论续期成功还是失败，都必须立即确认 HAProxy 已恢复：
-
-```bash
-sudo systemctl is-active haproxy
-curl --fail https://18.181.183.18/api/health
-```
-
-如果 lego 命令失败，应先执行 `sudo systemctl start haproxy` 恢复网站，再查看错误日志，不要让 HAProxy长期保持停止状态。
-
-### 6.5 公网 IP 变化时
-
-如果公网 IP 不再是 `18.181.183.18`：
-
-1. 先把新的固定 Elastic IP 关联到 `10.0.0.20`。
-2. 使用新 IP 重新申请证书，不能继续使用旧 IP 证书。
-3. 修改 Nginx `server_name` 和证书路径。
-4. 修改 `lego-renew.service` 中的 IP 和证书目录。
-5. 修改后端 `CORS_ORIGINS`。
-6. 修改本文档中的访问和验证命令。
-7. 执行 `systemctl daemon-reload`，再重启 Nginx、HAProxy 和证书 timer。
-
-## 7. 常用运维命令
-
-查看服务：
-
-```bash
-sudo systemctl status nginx haproxy lego-renew.timer --no-pager
-```
-
-查看日志：
-
-```bash
-sudo journalctl -u nginx -f
-sudo journalctl -u haproxy -f
-sudo journalctl -u lego-renew.service -n 200 --no-pager
-sudo tail -f /var/log/nginx/access.log /var/log/nginx/error.log
-```
-
-检查配置：
-
-```bash
-sudo nginx -t
-sudo haproxy -c -f /etc/haproxy/haproxy.cfg
-```
-
-检查端口：
-
-```bash
-sudo ss -lntp
-```
-
-验证后端：
-
-```bash
-curl --fail http://10.0.0.40:8002/api/health
-```
-
-验证公网入口：
-
-```bash
-curl --fail https://18.181.183.18/api/health
-curl -I https://18.181.183.18/login
-```
-
-## 8. 常见故障
-
-### 8.1 `/login` 或 `/admin` 刷新后返回 404
-
-确认 Nginx 包含 React fallback：
-
-```nginx
-location / {
-    try_files $uri $uri/ /index.html;
-}
-```
-
-### 8.2 前端显示无法连接 API
-
-打开浏览器开发者工具检查请求地址。正确地址应类似：
-
-```text
-https://18.181.183.18/api/auth/login
-```
-
-如果请求指向 `http://127.0.0.1:8002`，说明构建时未正确创建空的 `.env.production`，需要重新构建并发布前端。
-
-### 8.3 Nginx 返回 502
-
-从前端 EC2 检查：
-
-```bash
-curl --fail http://10.0.0.40:8002/api/health
-```
-
-如果失败，检查：
-
-- 后端服务是否运行。
-- 后端是否监听 `0.0.0.0:8002` 或 `10.0.0.40:8002`。
-- 后端安全组是否允许来自前端安全组的 TCP `8002`。
-- VPC 路由和主机防火墙是否允许 `10.0.0.20 -> 10.0.0.40:8002`。
-
-### 8.4 浏览器显示证书错误
-
-确认访问的是证书中的同一个 IP：
-
-```text
-https://18.181.183.18
-```
-
-然后检查：
-
-```bash
-sudo openssl x509 \
-  -in /var/lib/lego/certificates/18.181.183.18.crt \
-  -noout -issuer -subject -dates -ext subjectAltName
-```
-
-不要把 staging 证书配置给 Nginx；staging 证书不会被浏览器信任。
-
-## 9. 安全注意事项
-
-- 不要把任何密钥、证书私钥、管理员密码或 API Key 提交到 Git。
-- `/var/lib/lego` 必须仅允许 root 访问，不要把证书私钥复制到源码目录。
-- 前端只保存构建后的静态资源，不应包含后端 `.env`。
-- 数据库 TCP `5432` 只能由后端安全组访问。
-- 后端 TCP `8002` 只能由前端安全组访问。
-- 当前应用的部分高风险审计日志可能保存原始敏感 Prompt。正式处理真实业务数据前，应启用 EBS/RDS 加密、限制日志访问权限并配置合适的日志保留期限。
-- IP 地址证书寿命很短，自动续期和证书到期监控属于上线必备项，不是可选项。
-
-## 10. 官方参考资料
-
-- Let's Encrypt IP 地址证书：<https://letsencrypt.org/2026/01/15/6day-and-ip-general-availability>
-- Let's Encrypt 验证方式：<https://letsencrypt.org/docs/challenge-types/>
-- lego 官方文档：<https://go-acme.github.io/lego/>
-- lego 官方 releases：<https://github.com/go-acme/lego/releases>
-- AWS Elastic IP：<https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/working-with-eips.html>
-- AWS Session Manager：<https://docs.aws.amazon.com/systems-manager/latest/userguide/session-manager.html>
-- AWS Security Group 引用：<https://docs.aws.amazon.com/vpc/latest/userguide/security-group-rules.html>
+核对新机实际证书与续期责任人，确认目标 HTTPS 根路径返回 200、后端已就绪。由负责入口的运维人员按批准的上线流程接入新主机，再按第 5 节完成验收。新增节点时，应先同步现网仍在使用的旧版静态资源，避免旧页面请求落到新节点时返回 404。

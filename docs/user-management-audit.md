@@ -27,4 +27,4 @@ Logs 的“用户管理日志”标签记录本地及 Microsoft 登录成功／�
 
 如果旧启动流程已自动创建 `user_management_logs`，迁移会检查其列、主键和索引，复用兼容结构并保留已有日志，补齐缺失索引。`users.deleted_at` 已存在时也可继续；密码约束仍会更新。结构不兼容时会明确报错，不删除已有表，也不跳过版本直接标记成功。
 
-遇到 `DuplicateTable: user_management_logs` 时，使用修复后的迁移脚本重新执行 `uv run alembic upgrade head`，再用 `uv run alembic current` 确认 `20260921_0003 (head)`。
+遇到 `DuplicateTable: user_management_logs` 时，先按[后端更新流程](aws-ubuntu-ec2-backend-deployment-and-update.md)核对备份和现有表结构。用户审计迁移版本为 `20260921_0003`。使用修复后的迁移脚本执行 `uv run alembic upgrade head`，再用 `uv run alembic current --check-heads` 确认数据库已达到所部署代码的迁移头。
