@@ -192,9 +192,21 @@ async function run() {
       for(const session of new Set(result.chat.map(row=>row.session))) {
         const req=wait("/api/logs");
         await page.goto(url+"/admin/logs?session_id="+session);
-        const logs=await read(await req);
-        await page.locator("table.prompt-table tbody tr").first().waitFor();
-        const rendered=await page.locator("table.prompt-table tbody tr").count();
+        let batch=await read(await req);
+        const logs=[];
+        let rendered=0;
+        for (let number=1; ; number++) {
+          const items=Array.isArray(batch) ? batch : batch.items;
+          assert.ok(items.length && !logs.some(entry=>entry.id===items[0].id),"Expected another Prompt audit page");
+          logs.push(...items);
+          await page.locator("table.prompt-table tbody tr").first().waitFor();
+          if (!Array.isArray(batch)) await page.getByText("第 "+number+" 页 · 共 "+batch.total+" 条",{exact:true}).waitFor();
+          rendered+=await page.locator("table.prompt-table tbody tr").count();
+          if (Array.isArray(batch) || logs.length>=batch.total) break;
+          const next=wait("/api/logs");
+          await button("下一页").click();
+          batch=await read(await next);
+        }
         for (const row of result.chat.filter(row=>row.session===session)) {
           const entry=logs.find(log=>log.scan_event_id===row.event);
           assert.ok(entry);

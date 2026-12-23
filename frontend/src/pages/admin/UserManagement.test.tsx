@@ -111,22 +111,58 @@ describe("User deletion", () => {
   });
 });
 
+it("pages the user directory, handles a disappearing final page and searches by login method", async () => {
+  const sso = { ...alice, username: "ms_example", display_name: "SSO member", auth_source: "microsoft" };
+  api.mockResolvedValueOnce({ items: [admin], total: 21 })
+    .mockResolvedValueOnce({ items: [alice], total: 21 })
+    .mockResolvedValueOnce({ items: [], total: 20 })
+    .mockResolvedValueOnce({ items: [admin], total: 20 })
+    .mockResolvedValueOnce({ items: [sso], total: 1 })
+    .mockResolvedValueOnce({ items: [], total: 0 });
+  render(<UsersPage />);
+  await screen.findByText("21 人");
+  fireEvent.click(screen.getByRole("button", { name: "下一页" }));
+  await screen.findByText("Alice");
+  expect(api).toHaveBeenLastCalledWith("/api/admin/users?limit=20&offset=20&paged=true");
+  fireEvent.click(screen.getByRole("button", { name: "刷新" }));
+  await screen.findByText("20 人");
+  expect(api).toHaveBeenLastCalledWith("/api/admin/users?limit=20&offset=0&paged=true");
+  fireEvent.change(screen.getByLabelText("按登录方式筛选"), { target: { value: "microsoft" } });
+  await screen.findByText("SSO member");
+  expect(api).toHaveBeenLastCalledWith("/api/admin/users?limit=20&offset=0&paged=true&auth_source=microsoft");
+  fireEvent.change(screen.getByLabelText("搜索用户"), { target: { value: " nobody " } });
+  await screen.findByText("没有符合当前筛选条件的用户。");
+  const [url, request] = api.mock.calls[api.mock.calls.length - 1];
+  expect(url).toBe("/api/admin/users/search");
+  expect(request?.method).toBe("POST");
+  expect(JSON.parse(String(request?.body))).toEqual({ limit: 20, offset: 0, keyword: "nobody", auth_source: "microsoft" });
+});
+
 describe("User management logs", () => {
   it("defaults to Prompt logs, then filters, paginates and refreshes user logs", async () => {
     api.mockImplementation(async (path) => path.startsWith("/api/logs/user-management") ? { items: [event], total: 30 } : []);
     render(<LogsPage />);
-    await waitFor(() => expect(api).toHaveBeenCalledWith("/api/logs"));
+    await waitFor(() => expect(api).toHaveBeenCalledWith("/api/logs?limit=20&offset=0&paged=true"));
     fireEvent.click(screen.getByRole("button", { name: "用户管理日志" }));
     await screen.findByText("Alice");
     fireEvent.change(screen.getByLabelText("操作类型"), { target: { value: "login" } });
     await waitFor(() => expect(api.mock.calls[api.mock.calls.length - 1]?.[0]).toContain("action=login"));
     fireEvent.change(screen.getByLabelText("操作结果"), { target: { value: "failure" } });
     await waitFor(() => expect(api.mock.calls[api.mock.calls.length - 1]?.[0]).toContain("result=failure"));
+    fireEvent.change(screen.getByLabelText("按登录方式筛选"), { target: { value: "local" } });
+    await waitFor(() => expect(api.mock.calls[api.mock.calls.length - 1]?.[0]).toContain("auth_source=local"));
     fireEvent.change(screen.getByLabelText("搜索用户管理日志"), { target: { value: "alice" } });
-    await waitFor(() => expect(api.mock.calls[api.mock.calls.length - 1]?.[0]).toContain("keyword=alice"));
+    await waitFor(() => expect(api.mock.calls[api.mock.calls.length - 1]?.[0]).toBe("/api/logs/user-management/search"));
     await waitFor(() => expect((screen.getByRole("button", { name: "下一页" }) as HTMLButtonElement).disabled).toBe(false));
     fireEvent.click(screen.getByRole("button", { name: "下一页" }));
-    await waitFor(() => expect(api.mock.calls[api.mock.calls.length - 1]?.[0]).toContain("offset=25"));
+    await waitFor(() => {
+      const [url, request] = api.mock.calls[api.mock.calls.length - 1];
+      expect(url).toBe("/api/logs/user-management/search");
+      expect(request?.method).toBe("POST");
+      expect(JSON.parse(String(request?.body))).toEqual({
+        limit: 20, offset: 20, keyword: "alice", action: "login", result: "failure", auth_source: "local",
+      });
+    });
     await waitFor(() => expect((screen.getByRole("button", { name: "刷新" }) as HTMLButtonElement).disabled).toBe(false));
     const calls = api.mock.calls.length;
     fireEvent.click(screen.getByRole("button", { name: "刷新" }));

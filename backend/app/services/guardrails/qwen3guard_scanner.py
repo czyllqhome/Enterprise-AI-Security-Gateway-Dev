@@ -82,6 +82,56 @@ def _resolve_input_device(model) -> str | None:
     return _resolve_runtime_device()
 
 
+def _policy_prefix(tokenizer, model):
+    """Prefill only public template tokens, never a prefix derived from a user's data."""
+    marker = "OFFICE_POLICY_BOUNDARY_4f325"
+    template = tokenizer.apply_chat_template([{"role": "user", "content": marker}], tokenize=False)
+    if template.count(marker) != 1:
+        return None
+    # The final token may merge with the first character of the variable input.
+    ids = tokenizer(template.split(marker)[0], add_special_tokens=False).input_ids[:-1]
+    if not 32 <= len(ids) <= 1024:
+        return None
+    prefix = torch.tensor([ids], dtype=torch.long)
+    result = model(input_ids=prefix, attention_mask=torch.ones_like(prefix), use_cache=True, logits_to_keep=1)
+    layers = tuple(result.past_key_values)
+    if len(layers) != model.config.num_hidden_layers or any(
+        k.ndim != 4 or k.shape != v.shape or k.size(0) != 1 or k.size(2) != len(ids)
+        for k, v in layers
+    ):
+        return None
+    return prefix[0], layers
+
+
+def _independent_cache(policy, inputs):
+    """Make disposable left-padded KV buffers. Generation mutates its cache in place."""
+    from transformers.cache_utils import DynamicCache
+
+    prefix, layers = policy
+    ids, mask = inputs.input_ids, inputs.attention_mask
+    length = prefix.numel()
+    if ids.ndim != 2 or ids.shape != mask.shape or ids.size(1) <= length:
+        return None
+    pads = (ids.size(1) - mask.sum(dim=1)).tolist()
+    for row, pad in enumerate(pads):
+        if (pad < 0 or pad >= length or mask[row, :pad].any() or not (mask[row, pad:] == 1).all()
+                or not torch.equal(ids[row, pad:pad + length], prefix)):
+            return None
+
+    def padded(tensor):
+        batch = tensor.new_zeros((len(pads), *tensor.shape[1:]))
+        for row, pad in enumerate(pads):
+            # Positions are relative to the first non-padding token. Copy only
+            # the part that fits inside the first 'length' padded positions.
+            batch[row, :, pad:] = tensor[0, :, :length - pad]
+        return batch
+
+    cache = DynamicCache()
+    for index, (keys, values) in enumerate(layers):
+        cache.update(padded(keys), padded(values), index)
+    return cache
+
+
 @lru_cache(maxsize=2)
 def _load_qwen3guard_artifacts(model_reference: str, device_preference: str = "auto"):
     tokenizer = AutoTokenizer.from_pretrained(
@@ -128,6 +178,7 @@ class Qwen3GuardScanner:
         self.max_new_tokens = settings.qwen3guard_max_new_tokens
         self.local_model_cache_dir = configure_local_model_cache()
         self.model_reference = self._ensure_model_reference()
+        self._policy_state = None
 
     def warmup(self) -> None:
         if not self.enabled:
@@ -165,6 +216,41 @@ class Qwen3GuardScanner:
             raw_output=raw_output,
         )
 
+    def _office_policy(self, tokenizer, model):
+        config = getattr(model, "config", None)
+        if (getattr(config, "model_type", None) != "qwen3" or model.training
+                or not config.use_cache or getattr(config, "sliding_window", None)
+                or _resolve_input_device(model) != "cpu"):
+            return None
+        state = self._policy_state
+        if state is None or state[0] is not tokenizer or state[1] is not model:
+            state = (tokenizer, model, _policy_prefix(tokenizer, model))
+            self._policy_state = state
+        return state[2]
+
+    def warmup_office(self) -> int:
+        tokenizer, model = _load_qwen3guard_artifacts(self.model_reference, self.device)
+        with torch.inference_mode():
+            policy = self._office_policy(tokenizer, model)
+            return policy[0].numel() if policy is not None else 0
+
+    def _office_cache(self, tokenizer, model, inputs):
+        policy = self._office_policy(tokenizer, model)
+        return _independent_cache(policy, inputs) if policy is not None else None
+
+    def _generate_office(self, tokenizer, model, inputs):
+        options = dict(max_new_tokens=self.max_new_tokens, do_sample=False)
+        try:
+            cache = self._office_cache(tokenizer, model, inputs)
+            if cache is not None:
+                # Keep the full inputs and mask. HF uses past length to select
+                # the remaining input, and the full mask to compute positions.
+                return model.generate(**inputs, **options, past_key_values=cache)
+        except Exception:
+            self._policy_state = (tokenizer, model, None)
+            logger.warning("Office policy prefill unavailable. Retrying full prompts.")
+        return model.generate(**inputs, **options)
+
     def scan_prompts(self, texts: list[str]) -> list[Qwen3GuardModerationResult]:
         """Moderate a caller-bounded batch of independent document windows."""
         if not texts:
@@ -192,11 +278,7 @@ class Qwen3GuardScanner:
         if input_device is not None:
             model_inputs = model_inputs.to(input_device)
         with torch.inference_mode() if torch is not None else nullcontext():
-            generated_ids = model.generate(
-                **model_inputs,
-                max_new_tokens=self.max_new_tokens,
-                do_sample=False,
-            )
+            generated_ids = self._generate_office(tokenizer, model, model_inputs)
         if len(generated_ids) != len(texts):
             raise RuntimeError("Qwen3Guard output count mismatch.")
 

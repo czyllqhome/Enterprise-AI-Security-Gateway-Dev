@@ -6,8 +6,7 @@ import pytest
 
 from app.core.config import get_settings
 from app.models import ChatLog, ScanEvent, UploadedFile, User
-from app.schemas.image_recognition import IMAGE_PROVIDERS, ImageRecognitionConfig
-from app.schemas.providers import ProviderCredentialUpsertRequest
+from app.schemas.image_recognition import ImageRecognitionConfig
 from app.services import console_service
 from app.services.file_review_scanner import FileReviewScanner
 from app.services.guardrails import business_sensitive_scanner
@@ -52,7 +51,7 @@ def demo_get(client, path):
     return response.json()
 
 
-def test_demo_sees_platforms_without_model_choices_or_diagnostics(client, db_session):
+def test_demo_rule_responses_hide_providers_models_and_diagnostics(client, db_session):
     service = SystemSettingService(db_session)
     service.set_business_sensitive_config("openrouter", MODEL)
     service.set_image_recognition_config(ImageRecognitionConfig(provider="openai", model=MODEL, mode="both"))
@@ -61,16 +60,11 @@ def test_demo_sees_platforms_without_model_choices_or_diagnostics(client, db_ses
     assert all(not rule["detail"] for rule in rules["scanners"])
     assert rules["pii_config"] is None
     assert next(rule for rule in rules["scanners"] if rule["id"] == "pii")["name"] == "PII"
-    business = rules["business_sensitive_config"]
-    assert business["provider"] == "openrouter" and business["configured"]
-    assert not business["model"] and not business["detail"]
-    assert {option["provider"]: option["label"] for option in business["options"]} == {
-        "openrouter": "OpenRouter", "qwen": "阿里云百炼", "bedrock": "AWS Bedrock", "ollama": "Ollama",
-    }
-    assert all(not opt["model"] and not opt["description"] for opt in business["options"])
+    assert rules["business_sensitive_config"] is None
+    assert "openrouter" not in str(rules).lower()
     image = demo_get(client, IMAGE)
-    assert image["configured"] and image["providers"] == [{"provider": p, "models": []} for p in IMAGE_PROVIDERS]
-    assert image["config"]["provider"] == "openai" and image["config"]["model"] == ""
+    assert image["configured"] and set(image) == {"configured", "config"}
+    assert set(image["config"]) == {"mode", "thresholds"}
     assert image["config"]["mode"] == "both" and image["config"]["thresholds"]
     summary = demo_get(client, "/api/console/summary")
     assert summary["provider"] == get_settings().default_provider and summary["model"] == ""
@@ -133,6 +127,7 @@ def test_demo_can_edit_rules_without_exposing_models_in_write_responses(client, 
     assert rules.status_code == 200 and MODEL not in rules.text
     assert settings.get_enabled_scanners() == ["pii"] and not settings.get_scanner_strict_mode()
     assert rules.json()["pii_config"] is None
+    assert rules.json()["business_sensitive_config"] is None and "openrouter" not in rules.text.lower()
 
 
 def test_only_full_admin_can_change_the_pii_engine(client, db_session):
@@ -165,9 +160,9 @@ def test_enterprise_model_credentials_are_only_used_by_the_business_scanner(clie
     assert business["provider"] == "enterprise" and business["model"] == MODEL
     assert business["enterprise"] == {"base_url": url, "has_api_key": True, "key_encryption_enabled": True}
     assert key not in client.get(SCANNERS, headers=admin).text
-    hidden = demo_get(client, SCANNERS)["business_sensitive_config"]
-    assert hidden["enterprise"] is None and url not in str(hidden)
-    assert "enterprise" not in [option["provider"] for option in hidden["options"]]
+    hidden = demo_get(client, SCANNERS)
+    assert hidden["business_sensitive_config"] is None and url not in str(hidden)
+    assert "enterprise" not in str(hidden) and key not in str(hidden)
     assert url not in str(ProviderCredentialService(db_session).list_providers())
     settings = SystemSettingService(db_session)
     record = settings._get(settings.ENTERPRISE_BUSINESS_KEY)
@@ -228,32 +223,40 @@ def test_enterprise_model_retains_key_only_for_same_destination(client, db_sessi
     assert updated.api_key == "key-2" and updated.base_url == "http://127.0.0.1:8080/v1"
 
 
-@pytest.mark.parametrize(("provider", "expected"), [
-    ("openrouter", "qwen/qwen3.8-flash"), ("qwen", "qwen3.8-flash"),
-])
-def test_demo_platform_only_writes_apply_runtime_default_and_reject_specific_models(
-    client, db_session, provider, expected,
-):
+def test_demo_edits_image_rules_without_seeing_or_changing_model_bindings(client, db_session):
     admin = auth_headers("admin")
     demo = auth_headers("admin_demo")
-    ProviderCredentialService(db_session).upsert_provider(ProviderCredentialUpsertRequest(
-        provider=provider, api_key="unused", default_model=MODEL, models=[MODEL, expected],
-    ))
-    image_payload = ImageRecognitionConfig(provider=provider, mode="both").model_dump(exclude={"model"})
-    assert client.put(IMAGE, json=image_payload, headers=admin).status_code == 422
-    for path, payload in ((SCANNERS + "/business-sensitive", {"provider": provider}), (IMAGE, image_payload)):
-        admin_response = client.put(path, json={**payload, "model": MODEL}, headers=admin)
-        assert admin_response.status_code == 200 and MODEL in admin_response.text
-        saved = client.put(path, json=payload, headers=demo)
-        assert saved.status_code == 200 and expected not in saved.text and MODEL not in saved.text
-        if path == SCANNERS + "/business-sensitive":
-            assert saved.json()["pii_config"] is None
-        assert client.put(path, json={**payload, "model": MODEL}, headers=demo).status_code == 403
-        assert client.put(path, json=payload, headers=auth_headers("user")).status_code == 403
-    runtime = BusinessSensitiveScanner().resolve_runtime_config(db_session)
-    assert runtime.provider == provider and runtime.model == expected
-    image = SystemSettingService(db_session).get_image_recognition_config()
-    assert image.provider == provider and image.model == expected and image.mode == "both"
+    settings = SystemSettingService(db_session)
+    settings.set_business_sensitive_config("openrouter", MODEL)
+    config = ImageRecognitionConfig(provider="openai", model=MODEL)
+    settings.set_image_recognition_config(config)
+    payload = {"mode": "both", "thresholds": {**config.thresholds, "HATE": "high"}}
+    assert client.put(IMAGE, json=payload, headers=admin).status_code == 422
+    assert client.put(IMAGE, json=payload, headers=auth_headers("user")).status_code == 403
+    for extra in ({"provider": "qwen"}, {"model": MODEL}, {"provider": "openrouter", "model": MODEL}):
+        for path, body in ((BUSINESS, {"provider": "qwen", **extra}), (IMAGE, {**payload, **extra})):
+            denied = client.put(path, json=body, headers=demo)
+            assert denied.status_code == 403 and MODEL not in denied.text and "qwen" not in denied.text
+    assert settings.get_business_sensitive_config() == {"provider": "openrouter", "model": MODEL}
+    assert settings.get_image_recognition_config() == config
+    saved = client.put(IMAGE, json=payload, headers=demo)
+    assert saved.status_code == 200 and saved.json() == {"configured": True, "config": payload}
+    assert settings.get_image_recognition_config() == config.model_copy(update=payload)
     reset = client.delete(IMAGE, headers=demo)
-    assert reset.status_code == 200 and not reset.json()["configured"]
-    assert not reset.json()["config"]["model"] and all(not p["models"] for p in reset.json()["providers"])
+    assert reset.status_code == 200 and reset.json()["configured"]
+    assert set(reset.json()) == {"configured", "config"} and set(reset.json()["config"]) == {"mode", "thresholds"}
+    assert settings.get_saved_image_recognition_config() == config
+    assert client.delete(IMAGE, headers=admin).json()["configured"] is False
+    assert client.delete(IMAGE, headers=demo).json()["configured"] is False
+    assert settings.get_saved_image_recognition_config() is None
+    assert client.put(IMAGE, json=payload, headers=demo).json() == {"configured": True, "config": payload}
+    assert settings.get_image_recognition_config() == ImageRecognitionConfig(**payload)
+
+
+def test_demo_cannot_select_image_input_on_an_incompatible_saved_binding(client, db_session):
+    settings = SystemSettingService(db_session)
+    config = ImageRecognitionConfig(provider="qwen", model="deepseek-v4-flash", mode="ocr")
+    settings.set_image_recognition_config(config)
+    denied = client.put(IMAGE, json={"mode": "both", "thresholds": config.thresholds}, headers=auth_headers("admin_demo"))
+    assert denied.status_code == 422 and config.provider not in denied.text and config.model not in denied.text
+    assert settings.get_image_recognition_config() == config

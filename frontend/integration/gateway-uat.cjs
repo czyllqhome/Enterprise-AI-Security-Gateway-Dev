@@ -133,11 +133,13 @@ async function verifyStored(names) {
       assert.equal(previous.username,name);
       assert.ok(previous.complete && previous.prompts.length && previous.attachmentAudit.length);
       await link(page,"用户管理").click();
+      await page.getByLabel("搜索用户",{exact:true}).fill(name);
       const active=page.getByLabel("启用 "+name,{exact:true});
       await active.waitFor();
       assert.equal(await active.isChecked(),false,name+" should be disabled");
       await link(page,"审计日志").click();
       await page.getByLabel("搜索 Prompt 日志").fill(name);
+      await find(page,"第 1 页 · 共 "+previous.prompts.length+" 条");
       const rows=page.locator("table.prompt-table tbody tr");
       await rows.nth(previous.prompts.length-1).waitFor();
       assert.deepEqual(await rows.allInnerTexts(),previous.prompts);
@@ -323,6 +325,7 @@ async function run() {
     await link(admin,"审计日志").click();
     const rows=admin.locator("table.prompt-table tbody tr");
     await admin.getByLabel("搜索 Prompt 日志").fill(username);
+    await find(admin,"第 1 页 · 共 8 条");
     await rows.nth(7).waitFor();
     const prompts=await rows.allInnerTexts();
     assert.equal(prompts.length,8);
@@ -391,11 +394,13 @@ async function run() {
     try {
       if (created) {
         await admin.goto(base+"/admin/users");
+        await admin.getByLabel("搜索用户",{exact:true}).fill(username);
         const active = admin.getByLabel("启用 "+username,{exact:true});
         await active.waitFor();
         if (await active.isChecked()) await active.click();
         await admin.getByRole("row").filter({has:active}).getByText("已停用",{exact:true}).waitFor();
         await admin.reload();
+        await admin.getByLabel("搜索用户",{exact:true}).fill(username);
         await active.waitFor();
         assert.equal(await active.isChecked(),false);
         result.accountDisabled=true;

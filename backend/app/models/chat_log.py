@@ -24,4 +24,7 @@ class ChatLog(Base):
 
     @property
     def sanitized_content(self) -> str:
+        # Historical high-risk rows without a scan event may still store raw input.
+        if self.decision in ("review", "blocked") and self.scan_event_id is None:
+            return "（历史记录未保留脱敏内容）"
         return self.original_sensitive_content

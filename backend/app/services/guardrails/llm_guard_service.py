@@ -339,6 +339,11 @@ class GuardrailService:
         metadata["config_fingerprint"] = hashlib.sha256(json.dumps(metadata, sort_keys=True).encode()).hexdigest()
         return metadata
 
+    def warmup_office(self) -> int:
+        if self._qwen3guard_scanner is None:
+            return 0
+        return self._qwen3guard_scanner.warmup_office()
+
     def warmup_pii(self, config: PiiConfig) -> None:
         if config.engine == "presidio":
             self._presidio_scanner.warmup()

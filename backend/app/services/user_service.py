@@ -1,7 +1,7 @@
 from datetime import UTC, datetime
 from typing import get_args
 
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, or_, select
 from sqlalchemy.orm import Session
 
 from ..core.security import hash_password
@@ -29,8 +29,28 @@ class UserService:
     def __init__(self, db: Session):
         self.db = db
 
-    def list_users(self) -> list[User]:
-        return list(self.db.scalars(select(User).where(User.deleted_at.is_(None)).order_by(User.username)).all())
+    def list_users(
+        self, *, keyword: str = "", auth_source: str | None = None,
+        limit: int = 100, offset: int = 0, paged: bool = False,
+    ):
+        # The Microsoft identity is one-to-one. Read only the public columns of this page.
+        stmt = select(
+            User.id, User.username, User.display_name, User.auth_source, User.role,
+            User.is_active, User.created_at, User.updated_at, User.last_login_at,
+        ).where(User.deleted_at.is_(None))
+        if auth_source:
+            stmt = stmt.where(User.auth_source == auth_source)
+        if term := keyword.strip():
+            stmt = stmt.where(or_(User.username.icontains(term, autoescape=True),
+                                  User.display_name.icontains(term, autoescape=True)))
+        total = self.db.scalar(stmt.with_only_columns(func.count(User.id))) if paged else None
+        stmt = (
+            stmt.add_columns(MicrosoftIdentity.tenant_id, MicrosoftIdentity.object_id)
+            .outerjoin(MicrosoftIdentity, MicrosoftIdentity.user_id == User.id)
+            .order_by(User.username, User.id).offset(offset).limit(limit)
+        )
+        items = self.db.execute(stmt).mappings().all()
+        return {"items": items, "total": total} if paged else items
 
     def get_user(self, user_id: int) -> User:
         user = self.db.scalar(select(User).where(User.id == user_id).with_for_update()

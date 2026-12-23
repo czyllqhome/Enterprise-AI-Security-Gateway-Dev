@@ -9,6 +9,7 @@ class ProviderCredentialUpsertRequest(BaseModel):
     provider: str
     display_name: str | None = None
     is_custom: bool = False
+    is_enterprise_local: bool | None = None
     create_only: bool = False
     api_key: str | None = Field(default=None, repr=False)
     clear_api_key: bool = False
@@ -27,6 +28,9 @@ class ProviderCredentialResponse(BaseModel):
     provider: str
     display_name: str
     is_custom: bool = Field(default=False, exclude_if=lambda value: not value)
+    is_enterprise_local: bool = Field(default=False, exclude_if=lambda value: not value)
+    locked_models: dict[str, str] = Field(default_factory=dict, exclude_if=lambda value: not value)
+    deletion_blocked_reason: str | None = Field(default=None, exclude_if=lambda value: value is None)
     configured: bool
     requires_api_key: bool
     masked_api_key: str | None

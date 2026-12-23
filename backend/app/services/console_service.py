@@ -850,7 +850,7 @@ class ConsoleService:
                     channel="audit",
                     severity="medium",
                     title="Sensitive content was sent after confirmation",
-                    summary=(log.original_sensitive_content or "")[:160],
+                    summary=(log.sanitized_content or "")[:160],
                     actor=log.username or "Guest",
                     status="logged",
                     created_at=log.created_at,

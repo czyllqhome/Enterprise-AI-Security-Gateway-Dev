@@ -8,7 +8,7 @@ from ..core.config import get_settings
 from ..models.system_setting import SystemSetting
 from ..schemas.image_recognition import (
     IMAGE_INPUT_SUPPORT, IMAGE_PROVIDERS, ImageProviderOption, ImageRecognitionConfig, ImageRecognitionConfigResponse,
-    ImageRecognitionPlatformConfig,
+    ImageRecognitionRules, ImageRecognitionRulesResponse,
 )
 from ..schemas.pii import PiiConfig
 from ..schemas.rule_policy import PersonalBusinessRules, RulePolicy, RulePolicySettings, SavedPersonalRules
@@ -50,16 +50,15 @@ class SystemSettingService:
         self.db.execute(delete(SystemSetting).where(SystemSetting.key == self.IMAGE_RECOGNITION_CONFIG_KEY))
         self.db.commit()
 
-    def get_image_recognition_settings(self, *, include_models: bool = True) -> ImageRecognitionConfigResponse:
+    def get_image_recognition_settings(
+        self, *, include_models: bool = True,
+    ) -> ImageRecognitionConfigResponse | ImageRecognitionRulesResponse:
         saved = self.get_saved_image_recognition_config()
         config = saved or ImageRecognitionConfig()
         if not include_models:
-            return ImageRecognitionConfigResponse(
+            return ImageRecognitionRulesResponse(
                 configured=saved is not None,
-                config=ImageRecognitionPlatformConfig(
-                    mode=config.mode, provider=config.provider, thresholds=config.thresholds,
-                ),
-                providers=[ImageProviderOption(provider=provider, models=[]) for provider in IMAGE_PROVIDERS],
+                config=ImageRecognitionRules(mode=config.mode, thresholds=config.thresholds),
             )
         catalog = {p.provider: p for p in ProviderCredentialService(self.db).list_providers()}
         providers = []

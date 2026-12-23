@@ -1,4 +1,25 @@
 .model-platforms { max-width: 1280px; margin-inline: auto; container-type: inline-size; }
+.platform-create, .platform-add-model { display: flex; flex-wrap: wrap; gap: 10px; align-items: end; }
+.platform-add-model label { flex: 1 1 12rem; }
+.platform-models {
+  padding: 0;
+  margin: 0;
+  list-style: none;
+  max-height: 17rem;
+  overflow: auto;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+.platform-models li { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px 6px 14px; }
+.platform-models li + li { border-top: 1px solid var(--line); }
+.platform-models strong { font-size: var(--text-small); font-weight: 500; }
+.platform-models span { display: inline-block; padding: 2px 7px; background: var(--blue-soft); color: var(--blue); border-radius: 5px; margin-left: 8px; }
+.platform-models small, .platform-key-label span { display: block; font-size: var(--text-caption); color: var(--muted); }
+.platform-models button:not(:disabled):hover { color: var(--red); }
+.platform-models .icon-btn { flex: none; }
+.platform-bulk summary { width: fit-content; cursor: pointer; color: var(--blue); font-size: var(--text-small); }
+.platform-bulk label { margin-top: 10px; }
+.platform-editor .platform-removed, .platform-editor .platform-blocked { color: var(--orange); flex-basis: 100%; }
 .platform-layout { display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px; }
 .platform-options {
   display: grid;

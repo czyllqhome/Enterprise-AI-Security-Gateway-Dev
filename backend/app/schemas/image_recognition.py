@@ -36,12 +36,18 @@ class ImageRecognitionConfig(BaseModel):
     thresholds: ImageThresholds = Field(default_factory=lambda: dict.fromkeys(IMAGE_CATEGORIES, "none"))
 
 
-class ImageRecognitionConfigUpdate(ImageRecognitionConfig):
-    # A PUT replaces the complete setting, including every per-category threshold.
+class ImageRecognitionRules(BaseModel):
+    """Rules that can be viewed and edited independently of the configured model."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
     mode: ImageRecognitionMode
-    provider: ImageProvider
-    model: ImageModelName
     thresholds: ImageThresholds
+
+
+class ImageRecognitionConfigUpdate(ImageRecognitionRules):
+    # Authorize the binding fields before validating them against the provider catalog.
+    provider: str | None = None
+    model: str | None = None
 
 
 class ImageProviderOption(BaseModel):
@@ -49,19 +55,14 @@ class ImageProviderOption(BaseModel):
     models: list[str]
 
 
-class ImageRecognitionPlatformConfig(BaseModel):
-    """Demo users choose the platform. Persisted settings still require a non-empty model."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-    mode: ImageRecognitionMode
-    provider: ImageProvider
-    model: Literal[""] = ""
-    thresholds: ImageThresholds
+class ImageRecognitionRulesResponse(BaseModel):
+    configured: bool
+    config: ImageRecognitionRules
 
 
 class ImageRecognitionConfigResponse(BaseModel):
     configured: bool
-    config: ImageRecognitionConfig | ImageRecognitionPlatformConfig
+    config: ImageRecognitionConfig
     providers: list[ImageProviderOption]
     image_input_support: dict[ImageProvider, dict[str, bool]] = Field(default_factory=dict)
 

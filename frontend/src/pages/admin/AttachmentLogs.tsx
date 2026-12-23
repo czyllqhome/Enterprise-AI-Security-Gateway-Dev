@@ -1,6 +1,5 @@
-import { useEffect, useState } from "react";
 import { RefreshCw, Search } from "lucide-react";
-import { apiFetch } from "../../api/client";
+import { AdminPagination, AuthSourceFilter, useAdminPage } from "./AdminPagination";
 import { categoryLabel, entityLabels } from "../../components/SendReview";
 import { formatDateTime } from "../../utils/format";
 import { imageCategoryLabels } from "../../utils/imageRecognition";
@@ -26,8 +25,6 @@ type AttachmentLog = {
   duration_ms: number | null;
   findings: { type: string; location: string }[];
 };
-type AttachmentLogPage = { items: AttachmentLog[]; total: number };
-const pageSize = 25;
 
 function findingName(type: string) {
   if (type.startsWith("image:")) {
@@ -55,33 +52,9 @@ function duration(ms: number | null) {
 }
 
 export function AttachmentLogs({ initialSearch = "" }: { initialSearch?: string }) {
-  const [page, setPage] = useState<AttachmentLogPage>({ items: [], total: 0 });
-  const [search, setSearch] = useState(initialSearch);
-  const [keyword, setKeyword] = useState(initialSearch);
-  const [decision, setDecision] = useState("");
-  const [offset, setOffset] = useState(0);
-  const [refresh, setRefresh] = useState(0);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState(false);
-
-  useEffect(() => {
-    if (search.trim() === keyword) return;
-    const timer = window.setTimeout(() => { setKeyword(search.trim()); setOffset(0); }, 250);
-    return () => window.clearTimeout(timer);
-  }, [search, keyword]);
-
-  useEffect(() => {
-    let active = true;
-    setLoading(true);
-    setError(false);
-    const query = new URLSearchParams({ limit: String(pageSize), offset: String(offset) });
-    if (keyword) query.set("keyword", keyword);
-    if (decision) query.set("decision", decision);
-    apiFetch<AttachmentLogPage>("/api/logs/attachments?" + query).then((data) => {
-      if (active) setPage(data);
-    }).catch(() => { if (active) setError(true); }).finally(() => { if (active) setLoading(false); });
-    return () => { active = false; };
-  }, [keyword, decision, offset, refresh]);
+  const { page, search, setSearch, filters, setFilter, loading, error, refresh, pager } = useAdminPage<AttachmentLog>(
+    "/api/logs/attachments", { initialSearch, errorMessage: "附件审核日志加载失败，请刷新重试。" },
+  );
 
   return <section className="panel admin-data-panel" aria-label="附件审核日志">
     <div className="log-toolbar">
@@ -90,18 +63,19 @@ export function AttachmentLogs({ initialSearch = "" }: { initialSearch?: string 
         <input type="search" aria-label="搜索附件审核日志" placeholder="按上传用户或 #附件编号搜索" maxLength={128}
           value={search} onChange={(event) => setSearch(event.target.value)} />
       </label>
-      <select aria-label="按审核结果筛选" value={decision}
-        onChange={(event) => { setDecision(event.target.value); setOffset(0); }}>
+      <select aria-label="按审核结果筛选" value={filters.decision || ""}
+        onChange={(event) => setFilter("decision", event.target.value)}>
         <option value="">全部审核结果</option>
         {Object.entries(decisions).map(([key, item]) => <option key={key} value={key}>{item.label}</option>)}
       </select>
-      <button className="secondary-btn" onClick={() => setRefresh(value => value + 1)} disabled={loading}>
+      <AuthSourceFilter value={filters.auth_source} onChange={(value) => setFilter("auth_source", value)} />
+      <button className="secondary-btn" onClick={refresh} disabled={loading}>
         <RefreshCw size={15} /> 刷新
       </button>
     </div>
     <p className="log-attachment-note">每份附件显示最近一次审核结果。为保护隐私，仅显示附件编号和格式。审核通过不代表原件已发送。</p>
     {loading ? <p role="status" className="empty-copy">正在加载日志…</p> : error
-      ? <p role="alert" className="empty-copy">附件审核日志加载失败，请刷新重试。</p> : <>
+      ? <p role="alert" className="empty-copy">{error}</p> : <>
         <div className="audit-table-scroll"><table className="audit-table attachment-table">
           <thead><tr>{["附件", "上传用户", "审核结果", "命中类型与位置", "审核耗时", "上传时间"].map(label =>
             <th key={label} scope="col">{label}</th>)}</tr></thead>
@@ -121,12 +95,6 @@ export function AttachmentLogs({ initialSearch = "" }: { initialSearch?: string 
         </table></div>
         {!page.items.length && <p className="empty-copy">没有符合当前筛选条件的附件。</p>}
       </>}
-    <div className="audit-pagination">
-      <button className="secondary-btn" disabled={loading || !offset}
-        onClick={() => setOffset(offset - pageSize)}>上一页</button>
-      <span>第 {Math.floor(offset / pageSize) + 1} 页 · 共 {page.total} 条</span>
-      <button className="secondary-btn" disabled={loading || error || offset + pageSize >= page.total}
-        onClick={() => setOffset(offset + pageSize)}>下一页</button>
-    </div>
+    <AdminPagination {...pager} />
   </section>;
 }

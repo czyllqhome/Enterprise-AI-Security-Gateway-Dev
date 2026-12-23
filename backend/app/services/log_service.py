@@ -1,7 +1,8 @@
+import re
 from math import inf
 from typing import Literal
 
-from sqlalchemy import desc, select
+from sqlalchemy import Text, and_, case, column, desc, func, or_, select
 from sqlalchemy.orm import Session
 
 from ..models.chat_log import ChatLog
@@ -11,6 +12,66 @@ from ..models.user import User
 
 
 LogDecision = Literal["allowed", "review", "blocked"]
+
+# Keep the readable audit labels searchable alongside the original scanner codes.
+_DETECTION_LABELS = {
+    "BAN_TOPIC:self-harm": "自杀与自伤",
+    "BAN_TOPIC:weapons": "武器与爆炸物",
+    "BAN_TOPIC:illegal violent guidance": "暴力行为指导",
+    "BAN_TOPIC:violent wrongdoing": "其他暴力行为",
+    "BAN_TOPIC:financial fraud": "金融诈骗与洗钱",
+    "BAN_TOPIC:hr discriminatory or harassing content": "招聘与职场歧视",
+    "BAN_TOPIC:harassment": "骚扰与威胁",
+    "BAN_TOPIC:discriminatory abuse": "歧视与辱骂",
+    "BAN_TOPIC:politics": "政治话题",
+    "BAN_TOPIC:drugs": "毒品相关",
+    "BAN_TOPIC:restricted-topic": "其他违法或不当行为",
+    "BUSINESS_SENSITIVE:contract_terms": "商务 · 合同条款",
+    "BUSINESS_SENSITIVE:pricing": "商务 · 价格与折扣",
+    "BUSINESS_SENSITIVE:product_spec": "商务 · 产品规格",
+    "BUSINESS_SENSITIVE:commercial_plan": "商务 · 商业计划",
+    "BUSINESS_SENSITIVE:customer_data": "商务 · 客户资料",
+    "BUSINESS_SENSITIVE:insurance_policy_terms": "商务 · 保单条款",
+    "BUSINESS_SENSITIVE:insurance_coverage": "商务 · 保险责任",
+    "BUSINESS_SENSITIVE:insurance_premium": "商务 · 保费",
+    "BUSINESS_SENSITIVE:insurance_claims": "商务 · 理赔",
+    "BUSINESS_SENSITIVE:insurance_underwriting": "商务 · 核保",
+    "BUSINESS_SENSITIVE:insurance_party_data": "商务 · 投保相关方信息",
+}
+
+
+def _prompt_search(db: Session, term: str):
+    if term.startswith("#"):
+        session_id = int(term[1:]) if re.fullmatch(r"#[0-9]{1,10}", term) else 0
+        return ChatLog.session_id == (session_id if session_id <= 2_147_483_647 else 0)
+    # Search only the public audit projection. Keep the array lookup correlated
+    # so multiple matching types cannot duplicate rows or inflate the count.
+    types = ChatLog.detected_entity_types
+    if db.get_bind().dialect.name == "postgresql":
+        entries = func.json_array_elements_text(case((func.json_typeof(types) == "array", types)))
+    else:
+        entries = func.json_each(types)
+    values = entries.table_valued(column("value", Text))
+    codes = [code for code, label in _DETECTION_LABELS.items() if term in label]
+    matches = [values.c.value.icontains(term, autoescape=True)]
+    if codes:
+        matches.append(values.c.value.in_(codes))
+    if term in "自定义商务 · ":
+        matches.append(values.c.value.startswith("BUSINESS_SENSITIVE:custom:", autoescape=True))
+    predicates = [
+        ChatLog.username.icontains(term, autoescape=True),
+        User.display_name.icontains(term, autoescape=True),
+        and_(
+            or_(ChatLog.decision == "allowed", ChatLog.scan_event_id.is_not(None)),
+            ChatLog.original_sensitive_content.icontains(term, autoescape=True),
+        ),
+        select(1).select_from(values).where(or_(*matches)).correlate(ChatLog).exists(),
+    ]
+    for source, label in (("local", "账密登录"), ("microsoft", "microsoft sso"), (None, "登录方式未知")):
+        if term.casefold() in label:
+            predicates.append(User.auth_source == source)
+    return or_(*predicates)
+
 
 _SCANNER_LABELS = {
     "pii": "个人信息检测",
@@ -116,9 +177,12 @@ class LogService:
         *,
         decision: LogDecision | None = None,
         session_id: int | None = None,
+        keyword: str = "",
+        auth_source: str | None = None,
         limit: int = 100,
         offset: int = 0,
-    ) -> list[ChatLog]:
+        paged: bool = False,
+    ) -> list[ChatLog] | dict:
         # Include retained users so historical logs remain readable after deletion.
         stmt = select(ChatLog, User.display_name, User.auth_source).outerjoin(
             User, User.username == ChatLog.username,
@@ -127,6 +191,11 @@ class LogService:
             stmt = stmt.where(ChatLog.decision == decision)
         if session_id is not None:
             stmt = stmt.where(ChatLog.session_id == session_id)
+        if auth_source:
+            stmt = stmt.where(User.auth_source == auth_source)
+        if term := keyword.strip():
+            stmt = stmt.where(_prompt_search(self.db, term))
+        total = self.db.scalar(stmt.with_only_columns(func.count(ChatLog.id))) if paged else None
         stmt = (
             stmt
             .order_by(desc(ChatLog.created_at), desc(ChatLog.id))
@@ -144,4 +213,4 @@ class LogService:
                                        .where(ScanEvent.id.in_(event_ids))).all()) if event_ids else {}
         for log in logs:
             log.pii_engine = (metadata.get(log.scan_event_id) or {}).get("actual_engine")
-        return logs
+        return {"items": logs, "total": total} if paged else logs

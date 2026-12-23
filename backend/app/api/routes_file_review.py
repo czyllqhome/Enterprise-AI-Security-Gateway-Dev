@@ -121,7 +121,7 @@ def upload_file_for_review(
 
 @router.get("/files/{file_id}/progress")
 def file_progress(file_id: int, current_user: User = Depends(get_current_user),
-                  db: Session = Depends(get_db)) -> dict[str, str]:
+                  db: Session = Depends(get_db)) -> dict[str, str | int]:
     try:
         return FileReviewService(db).get_progress(file_id, current_user=current_user)
     except UploadedFileNotFoundError as exc:

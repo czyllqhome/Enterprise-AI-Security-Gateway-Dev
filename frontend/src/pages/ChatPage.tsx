@@ -41,11 +41,26 @@ type AssistantReply = {
 type ChatDraft = {
   message?: string;
   attachment?: UploadedFile | null;
+  reviewProgress?: string;
   staleReview?: boolean;
   uploadingName?: string;
   uploadingSize?: number;
   uploadError?: string;
 };
+
+type FileProgress = { status: string; phase: string; completed_local_segments?: number };
+
+function reviewProgressLabel({ phase, completed_local_segments: count }: FileProgress) {
+  switch (phase) {
+    case "queued": return "等待后台审核";
+    case "starting": return "正在准备审核";
+    case "extracting": return "正在提取附件内容";
+    case "scanning": return count && Number.isSafeInteger(count) && count > 0
+      ? `安全检测中，已完成 ${count} 个本地检测片段` : "正在进行安全检测";
+    case "business": return "正在审核商务敏感内容";
+    default: return "安全审核中";
+  }
+}
 
 const imageExtensions = reviewExtensions.filter(ext => uploadingType(ext).startsWith("image/"));
 
@@ -130,7 +145,7 @@ export function ChatPage() {
   // Only keep drafts in memory. Async callbacks close over the originating key.
   const [drafts, setDrafts] = useState<Record<number, ChatDraft>>({});
   const draftKey = selected?.id ?? 0;
-  const { message = "", attachment = null, uploadingName, uploadingSize, uploadError, staleReview } = drafts[draftKey] ?? {};
+  const { message = "", attachment = null, uploadingName, uploadingSize, uploadError, staleReview, reviewProgress } = drafts[draftKey] ?? {};
   const uploadingAttachment = Boolean(uploadingName);
   const attachmentName = uploadingName || attachment?.original_filename || "";
   const [status, setStatus] = useState("");
@@ -208,27 +223,27 @@ export function ChatPage() {
     if (!attachment || staleReview || !["queued", "processing"].includes(attachment.status)) return;
     let cancelled = false;
     const fileId = attachment.id;
-    // Check quick scans promptly, then back off while OCR or model checks are running.
+    // Keep ordinary Office reviews responsive. Back off further only for long-running tasks.
+    const started = Date.now();
     let delay = 350;
     let timer = window.setTimeout(poll, delay);
     async function poll() {
       try {
-        const progress = await apiFetch<{ status: string; phase: string }>(`/api/file-review/files/${fileId}/progress`);
+        const progress = await apiFetch<FileProgress>(`/api/file-review/files/${fileId}/progress`);
         if (cancelled) return;
         if (progress.status === "queued" || progress.status === "processing") {
-          setStatus(progress.phase === "queued" ? "附件等待后台审核。" : "附件正在解析或审核。");
+          updateDraft({ reviewProgress: reviewProgressLabel(progress) });
         } else {
           const latest = await apiFetch<UploadedFile>(`/api/file-review/files/${fileId}?compact=true`);
           if (cancelled) return;
-          updateDraft({ attachment: latest });
-          setStatus("");
+          updateDraft({ attachment: latest, reviewProgress: undefined });
           if (attachmentState(latest) !== "pending") return;
         }
       } catch {
         if (cancelled) return;
-        setStatus("暂时无法获取审核进度，正在重试。");
+        updateDraft({ reviewProgress: "暂时无法获取审核进度，正在重试" });
       }
-      delay = Math.min(delay + (delay < 1800 ? 300 : 800), 4000);
+      delay = Date.now() - started < 60_000 ? Math.min(delay + 300, 1750) : Math.min(delay + 800, 4000);
       timer = window.setTimeout(poll, delay);
     }
     return () => { cancelled = true; window.clearTimeout(timer); };
@@ -245,8 +260,8 @@ export function ChatPage() {
     try {
       const latest = await apiFetch<UploadedFile>(`/api/file-review/files/${attachment.id}/retry?compact=true`, { method: "POST" });
       setAcknowledgedAttachmentReview(null);
-      updateDraft({ attachment: latest, staleReview: false });
-      setStatus("附件已加入审核队列。");
+      updateDraft({ attachment: latest, staleReview: false, reviewProgress: undefined });
+      setStatus("");
     } catch (error) {
       setStatus(error instanceof Error ? error.message : "无法重试审核。");
     } finally {
@@ -624,7 +639,7 @@ export function ChatPage() {
       return;
     }
     resetReview();
-    updateDraft({ attachment: null, uploadingName: file.name, uploadingSize: file.size, uploadError: undefined, staleReview: false });
+    updateDraft({ attachment: null, reviewProgress: undefined, uploadingName: file.name, uploadingSize: file.size, uploadError: undefined, staleReview: false });
     setStatus("");
     const form = new FormData();
     form.append("file", file);
@@ -650,13 +665,14 @@ export function ChatPage() {
 
   function clearAttachment() {
     setStatus("");
-    updateDraft({ attachment: null, uploadingName: undefined, uploadError: undefined, staleReview: false });
+    updateDraft({ attachment: null, reviewProgress: undefined, uploadingName: undefined, uploadError: undefined, staleReview: false });
     resetReview();
   }
 
   const filePending = fileState === "pending";
   const reviewComplete = attachment && (fileState === "review" || fileState === "passed");
-  const fileStatusLabel = uploadingAttachment ? "上传中" : filePending ? "安全审核中"
+  const fileStatusLabel = uploadingAttachment ? "上传中" : filePending
+    ? reviewProgress || (attachment?.status === "queued" ? "等待后台审核" : "安全审核中")
     : fileState === "blocked" ? "已拦截" : fileState === "incomplete" ? "审核未完成"
     : fileState === "review" ? acknowledged ? "已确认风险" : "待确认风险" : "审核通过";
   const attachmentReady = !issue && (!attachment || (reviewComplete && (fileState === "passed" || acknowledged)));

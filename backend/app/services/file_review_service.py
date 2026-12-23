@@ -4,6 +4,7 @@ from dataclasses import dataclass
 import json
 import os
 import tempfile
+from threading import Lock
 from time import perf_counter
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -53,6 +54,37 @@ class UploadedFilePayload:
     filename: str
     content: bytes
     content_type: str = "application/octet-stream"
+
+
+class _ProgressCheckpoints(ReviewCheckpointStore):
+    """Publish worker phases without sharing the review session across model threads."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._phase = "extracting"
+        self._lock = Lock()
+
+    def set_phase(self, phase: str) -> None:
+        with self._lock:
+            if self._phase == phase:
+                return
+            with self.session_factory() as db:
+                require_lease(db, self.file_id, self.lease_token).phase = phase
+                db.commit()
+            self._phase = phase
+
+    def run(self, kind, location, content, evaluate, encode, decode, reusable):
+        if kind == "privacy_v2":
+            # Images perform extraction inside their review pipeline.
+            self.set_phase("scanning")
+        if kind in {"business", "business_file"}:
+            # Local-only rules and cached business results never enter this callback.
+            def evaluate_business():
+                self.set_phase("business")
+                return evaluate()
+
+            return super().run(kind, location, content, evaluate_business, encode, decode, reusable)
+        return super().run(kind, location, content, evaluate, encode, decode, reusable)
 
 
 class FileReviewService:
@@ -268,16 +300,16 @@ class FileReviewService:
                             if identity.verified_mime.startswith("image/") else None)
             policy = review_policy_hash(enabled, business_config, pii_config, image_config, rule_policy,
                                         mime_type=identity.verified_mime)
+            # Bind progress to this run's policy. Only the final integrity and
+            # policy checks can publish a reviewed digest and decision.
+            identity.reviewed_sha256 = None
+            identity.review_policy = policy
             original_hash = identity.sha256
             suffix = record.extension
             db.commit()
 
             from .guardrails.llm_guard_service import get_guardrail_service
-            if lease_token:
-                job = require_lease(db, file_id, lease_token)
-                job.phase = "scanning"
-                db.commit()
-            checkpoints = ReviewCheckpointStore(SessionLocal, file_id, original_hash, policy, lease_token) if lease_token else None
+            checkpoints = _ProgressCheckpoints(SessionLocal, file_id, original_hash, policy, lease_token) if lease_token else None
             with tempfile.TemporaryDirectory(prefix="gateway-review-") as directory:
                 review_path = Path(directory) / ("original" + suffix)
                 review_path.write_bytes(original_bytes)
@@ -288,6 +320,8 @@ class FileReviewService:
                     )
                 else:
                     extracted = FileExtractionService().extract(review_path)
+                    if checkpoints:
+                        checkpoints.set_phase("scanning")
                     extracted.segments.append(ExtractedSegmentPayload("Original filename", record.original_filename))
                     # Manual retries reset the attempt counter. Let the checkpoint
                     # store serve saved windows before doing any speculative work.
@@ -422,10 +456,12 @@ class FileReviewService:
         self.db.commit()
         return self.get_file(file_id, current_user=current_user, compact=compact)
 
-    def get_progress(self, file_id: int, *, current_user: User) -> dict[str, str]:
-        # Polling needs no document text, checkpoint counts or policy configuration.
+    def get_progress(self, file_id: int, *, current_user: User) -> dict[str, str | int]:
+        # Poll only metadata. Do not load document contents, findings or policy settings.
         row = self.db.execute(
-            select(UploadedFile.status, ReviewJob.phase, UploadedFile.uploaded_by, AttachmentIdentity.owner_user_id)
+            select(UploadedFile.status, ReviewJob.phase, UploadedFile.uploaded_by, AttachmentIdentity.owner_user_id,
+                   UploadedFile.processing_started_at, AttachmentIdentity.sha256, AttachmentIdentity.review_policy,
+                   ReviewJob.state, ReviewJob.lease_until)
             .select_from(UploadedFile)
             .outerjoin(ReviewJob, ReviewJob.file_id == UploadedFile.id)
             .outerjoin(AttachmentIdentity, AttachmentIdentity.file_id == UploadedFile.id)
@@ -435,7 +471,17 @@ class FileReviewService:
             row.owner_user_id == current_user.id if row.owner_user_id is not None else row.uploaded_by == current_user.username
         )):
             raise UploadedFileNotFoundError("File was not found.")
-        return {"status": row.status, "phase": row.phase or row.status}
+        progress = {"status": row.status, "phase": row.phase or row.status}
+        if (row.status == "processing" and row.phase == "scanning" and row.state == "running"
+                and row.lease_until and utc(row.lease_until) > datetime.now(timezone.utc)
+                and row.processing_started_at and row.sha256 and row.review_policy):
+            progress["completed_local_segments"] = self.db.scalar(select(func.count()).where(
+                ReviewCheckpoint.file_id == file_id, ReviewCheckpoint.kind == "privacy_v2",
+                ReviewCheckpoint.state == "completed", ReviewCheckpoint.source_hash == row.sha256,
+                ReviewCheckpoint.policy_hash == row.review_policy,
+                ReviewCheckpoint.updated_at >= row.processing_started_at,
+            ))
+        return progress
 
     def get_status(self, file_id: int, *, current_user: User):
         record = self.db.get(UploadedFile, file_id, options=(

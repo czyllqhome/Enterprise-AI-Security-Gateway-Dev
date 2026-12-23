@@ -21,6 +21,11 @@ class LogEntryResponse(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class PromptLogPage(BaseModel):
+    items: list[LogEntryResponse]
+    total: int
+
+
 AttachmentDecision = Literal["allow", "needs_confirmation", "block", "unknown"]
 
 

@@ -1,14 +1,16 @@
-from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy.orm import Session
-from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
+from typing import Literal
 from uuid import uuid4
+
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 
 from ..core.auth import require_admin
 from ..core.db import get_db
 from ..models.user import User
 from ..models.microsoft_auth import MicrosoftIdentity
-from ..schemas.users import AdminUserResponse, MicrosoftUserCreateRequest
+from ..schemas.admin_search import AdminSearch
+from ..schemas.users import AdminUserPage, AdminUserResponse, MicrosoftUserCreateRequest
 from ..schemas.users import PasswordResetRequest, UserCreateRequest, UserResponse, UserUpdateRequest
 from ..services.user_audit_service import record_user_event
 from ..services.user_service import (
@@ -22,19 +24,23 @@ from ..services.user_service import (
 router = APIRouter(prefix="/api/admin/users", tags=["admin-users"])
 
 
-@router.get("", response_model=list[AdminUserResponse])
+@router.get("", response_model=list[AdminUserResponse] | AdminUserPage)
 def list_users(
+    auth_source: Literal["local", "microsoft"] | None = Query(default=None),
+    paged: bool = False,
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0, le=2_147_483_647),
     current_user: User = Depends(require_admin),
     db: Session = Depends(get_db),
-) -> list[AdminUserResponse]:
-    identities = {identity.user_id: identity for identity in db.scalars(select(MicrosoftIdentity))}
-    result = []
-    for user in UserService(db).list_users():
-        item = AdminUserResponse.model_validate(user)
-        if identity := identities.get(user.id):
-            item.tenant_id, item.object_id = identity.tenant_id, identity.object_id
-        result.append(item)
-    return result
+):
+    return UserService(db).list_users(auth_source=auth_source, limit=limit, offset=offset, paged=paged)
+
+
+@router.post("/search", response_model=AdminUserPage)
+def search_users(
+    query: AdminSearch, _: User = Depends(require_admin), db: Session = Depends(get_db),
+):
+    return UserService(db).list_users(paged=True, **query.model_dump())
 
 
 @router.post("/microsoft", response_model=AdminUserResponse, status_code=201)

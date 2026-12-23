@@ -63,19 +63,24 @@ def test_provider_visibility_follows_current_role_even_with_existing_admin_token
     assert provider in listing.json()["providers"]
     assert all(not item["models"] and not item["default_model"] for item in listing.json()["providers"])
     assert provider["base_url"] == ""
-    assert client.post(PROVIDERS, headers=original_token, json=config).status_code == 403
+    assert client.post(PROVIDERS, headers=original_token, json=config).status_code == 201
+    assert "private-default" in client.get(PROVIDERS + "?manage=true", headers=original_token).text
     saved = client.post(PROVIDERS, headers=original_token, json={"provider": "openai", "api_key": "changed-key"})
-    assert saved.status_code == 201 and "private-" not in saved.text
+    assert saved.status_code == 201 and saved.json()["models"] == config["models"]
     stored = client.get(PROVIDERS + "/openai", headers=owner).json()
     assert stored["base_url"] == config["base_url"] and stored["models"] == config["models"]
     assert stored["masked_api_key"] != full.json()["masked_api_key"]
     assert client.patch(f"{USERS}/{other.id}", headers=owner, json={"role": "user"}).status_code == 200
     assert client.get(USERS, headers=original_token).status_code == 403
+    assert client.get(PROVIDERS + "?manage=true", headers=original_token).status_code == 403
     assert client.get(PROVIDERS + "/openai", headers=original_token).json()["models"] == config["models"]
     assert client.delete(PROVIDERS + "/openai", headers=original_token).status_code == 403
 
 
-def test_demo_saves_platform_defaults_and_preserves_hidden_choices(client, db_session):
+def test_demo_key_only_edits_preserve_saved_model_choices(client, db_session, monkeypatch):
+    from app.core.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "business_sensitive_provider", "ollama")
     create_user(db_session, "admin", role="admin")
     create_user(db_session, "demo", role="admin_demo")
     owner, demo = auth_headers("admin"), auth_headers("demo")
@@ -86,10 +91,10 @@ def test_demo_saves_platform_defaults_and_preserves_hidden_choices(client, db_se
         response = client.post(PROVIDERS, headers=demo, json={
             "provider": provider, "api_key": "example-credential", "base_url": url,
         })
-        assert response.status_code == 201 and "custom" not in response.text and model not in response.text
+        assert response.status_code == 201 and response.json()["default_model"] == "custom"
         assert response.json()["base_url"] == url and response.json()["configured"]
         stored = client.get(f"{PROVIDERS}/{provider}", headers=owner).json()
-        assert stored["default_model"] == model and stored["models"] == ["custom", model]
+        assert stored["default_model"] == "custom" and stored["models"] == ["custom", model]
         assert client.delete(f"{PROVIDERS}/{provider}", headers=demo).status_code == 204
 
 

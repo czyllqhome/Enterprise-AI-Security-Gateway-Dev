@@ -11,10 +11,11 @@ from ..core.db import get_db
 from ..models.uploaded_file import UploadedFile
 from ..models.user import User
 from ..models.user_management_log import UserManagementLog
+from ..schemas.admin_search import AttachmentLogSearch, PromptLogSearch, UserManagementLogSearch
 from ..schemas.image_recognition import IMAGE_CATEGORIES
 from ..schemas.logs import (
     AttachmentAuditFinding, AttachmentDecision, AttachmentLogPage, AttachmentLogResponse,
-    LogEntryResponse, UserAuditAction, UserManagementLogPage,
+    LogEntryResponse, PromptLogPage, UserAuditAction, UserManagementLogPage,
 )
 from ..schemas.rule_policy import BUSINESS_SENSITIVE_CATEGORIES
 from ..services.log_service import LogService
@@ -23,16 +24,28 @@ from ..services.log_service import LogService
 router = APIRouter(prefix="/api/logs", tags=["logs"])
 
 
-@router.get("", response_model=list[LogEntryResponse])
+@router.get("", response_model=list[LogEntryResponse] | PromptLogPage)
 def list_logs(
     decision: Literal["allowed", "review", "blocked"] | None = Query(default=None),
-    session_id: int | None = Query(default=None, ge=1),
+    session_id: int | None = Query(default=None, ge=1, le=2_147_483_647),
+    auth_source: Literal["local", "microsoft"] | None = Query(default=None),
+    paged: bool = False,
     limit: int = Query(default=100, ge=1, le=500),
-    offset: int = Query(default=0, ge=0),
+    offset: int = Query(default=0, ge=0, le=2_147_483_647),
     _: User = Depends(require_admin),
     db: Session = Depends(get_db),
-) -> list[LogEntryResponse]:
-    return LogService(db).list_logs(decision=decision, session_id=session_id, limit=limit, offset=offset)
+):
+    return LogService(db).list_logs(
+        decision=decision, session_id=session_id, auth_source=auth_source,
+        limit=limit, offset=offset, paged=paged,
+    )
+
+
+@router.post("/search", response_model=PromptLogPage)
+def search_logs(
+    query: PromptLogSearch, _: User = Depends(require_admin), db: Session = Depends(get_db),
+):
+    return LogService(db).list_logs(paged=True, **query.model_dump())
 
 
 def _audit_location(value: str) -> str:
@@ -107,9 +120,10 @@ def _audit_findings(review: dict) -> list[AttachmentAuditFinding]:
 @router.get("/attachments", response_model=AttachmentLogPage)
 def list_attachment_logs(
     decision: AttachmentDecision | None = Query(default=None),
+    auth_source: Literal["local", "microsoft"] | None = Query(default=None),
     keyword: str = Query(default="", max_length=128),
     limit: int = Query(default=25, ge=1, le=100),
-    offset: int = Query(default=0, ge=0),
+    offset: int = Query(default=0, ge=0, le=2_147_483_647),
     _: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> AttachmentLogPage:
@@ -123,6 +137,8 @@ def list_attachment_logs(
     ).outerjoin(User, User.username == UploadedFile.uploaded_by)
     if decision:
         stmt = stmt.where(outcome == decision)
+    if auth_source:
+        stmt = stmt.where(User.auth_source == auth_source)
     term = keyword.strip()
     if term.startswith("#"):
         file_id = int(term[1:]) if re.fullmatch(r"#[0-9]{1,10}", term) else 0
@@ -145,13 +161,21 @@ def list_attachment_logs(
     return AttachmentLogPage(items=items, total=total)
 
 
+@router.post("/attachments/search", response_model=AttachmentLogPage)
+def search_attachment_logs(
+    query: AttachmentLogSearch, user: User = Depends(require_admin), db: Session = Depends(get_db),
+):
+    return list_attachment_logs(_=user, db=db, **query.model_dump())
+
+
 @router.get("/user-management", response_model=UserManagementLogPage)
 def list_user_management_logs(
     action: UserAuditAction | None = Query(default=None),
     result: Literal["success", "failure"] | None = Query(default=None),
+    auth_source: Literal["local", "microsoft"] | None = Query(default=None),
     keyword: str = Query(default="", max_length=128),
     limit: int = Query(default=25, ge=1, le=500),
-    offset: int = Query(default=0, ge=0),
+    offset: int = Query(default=0, ge=0, le=2_147_483_647),
     _: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ):
@@ -160,6 +184,8 @@ def list_user_management_logs(
         stmt = stmt.where(UserManagementLog.action == action)
     if result:
         stmt = stmt.where(UserManagementLog.result == result)
+    if auth_source:
+        stmt = stmt.where(UserManagementLog.auth_source == auth_source)
     if keyword.strip():
         fields = (UserManagementLog.actor_username, UserManagementLog.actor_display_name,
                   UserManagementLog.target_username, UserManagementLog.target_display_name)
@@ -168,3 +194,10 @@ def list_user_management_logs(
     items = db.scalars(stmt.order_by(UserManagementLog.created_at.desc(), UserManagementLog.id.desc())
                        .offset(offset).limit(limit)).all()
     return {"items": items, "total": total}
+
+
+@router.post("/user-management/search", response_model=UserManagementLogPage)
+def search_user_management_logs(
+    query: UserManagementLogSearch, user: User = Depends(require_admin), db: Session = Depends(get_db),
+):
+    return list_user_management_logs(_=user, db=db, **query.model_dump())

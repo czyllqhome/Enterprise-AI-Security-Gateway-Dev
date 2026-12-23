@@ -109,6 +109,39 @@ function uploadFile(review: UploadedFile["review_result"], id = 2, name = "conta
 
 const otherSession = { ...session, id: 13, title: "新项目讨论" };
 
+it("shows each review phase and polls compact results only after completion", async () => {
+  await openChat("检查附件");
+  const file = new File(["test"], "report.pdf", { type: "application/pdf" });
+  const upload = { id: 7, original_filename: file.name, content_type: file.type, size_bytes: file.size };
+  vi.useFakeTimers();
+  try {
+    api.mockResolvedValueOnce({ ...upload, status: "queued" })
+      .mockResolvedValueOnce({ status: "processing", phase: "extracting" })
+      .mockResolvedValueOnce({ status: "processing", phase: "scanning", completed_local_segments: 3 })
+      .mockResolvedValueOnce({ status: "processing", phase: "business" })
+      .mockResolvedValueOnce({ status: "completed", phase: "completed" })
+      .mockResolvedValueOnce({ ...upload, status: "completed", review_result: approved });
+    await act(async () => {
+      fireEvent.change(document.querySelector('input[type="file"]')!, { target: { files: [file] } });
+    });
+    const card = within(screen.getByRole("region", { name: "附件" }));
+    expect(card.getByText(/等待后台审核/)).toBeTruthy();
+    await act(async () => { await vi.advanceTimersByTimeAsync(350); });
+    expect(card.getByText(/正在提取附件内容/)).toBeTruthy();
+    await act(async () => { await vi.advanceTimersByTimeAsync(650); });
+    expect(card.getByText(/已完成 3 个本地检测片段/)).toBeTruthy();
+    await act(async () => { await vi.advanceTimersByTimeAsync(950); });
+    expect(card.getByText(/正在审核商务敏感内容/)).toBeTruthy();
+    expect(api).not.toHaveBeenCalledWith("/api/file-review/files/7?compact=true");
+    await act(async () => { await vi.advanceTimersByTimeAsync(1250); });
+    expect(card.getByText(/审核通过/)).toBeTruthy();
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+    expect(api.mock.calls.filter(([path]) => path.endsWith("/progress"))).toHaveLength(4);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it("pastes an unnamed screenshot as one reviewed image and preserves the draft", async () => {
   const input = await openChat("帮我解释这张截图");
   const image = new File(["screenshot"], "", { type: "image/png" });

@@ -66,7 +66,10 @@ def main() -> None:
         try:
             with SessionLocal() as db:
                 config = SystemSettingService(db).get_pii_config()
-            get_guardrail_service().warmup_pii(config)
+            guard = get_guardrail_service()
+            guard.warmup_pii(config)
+            prefix_tokens = guard.warmup_office()
+            logger.info("Office public policy prefill tokens=%s", prefix_tokens)
             logger.info("Local scanner warmup finished before claiming files.")
         except Exception:
             # Normal reviews still enforce the complete policy on every file.

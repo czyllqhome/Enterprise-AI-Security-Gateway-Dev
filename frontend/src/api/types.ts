@@ -16,6 +16,9 @@ export type Provider = {
   provider: string;
   display_name: string;
   is_custom?: boolean;
+  is_enterprise_local?: boolean;
+  locked_models?: Record<string, string>;
+  deletion_blocked_reason?: string;
   configured: boolean;
   requires_api_key: boolean;
   masked_api_key: string | null;

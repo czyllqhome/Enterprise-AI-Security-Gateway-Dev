@@ -150,16 +150,107 @@ def test_custom_permissions_and_demo_model_visibility(client, db_session, admin,
     for route in (PATH, PROBE):
         assert client.post(route, json=DRAFT).status_code == 401
         assert client.post(route, json=DRAFT, headers=member).status_code == 403
-        assert client.post(route, json=DRAFT, headers=demo).status_code == 403
     transport.assert_not_called()
-    client.post(PATH, json=DRAFT, headers=admin)
+    assert client.post(PROBE, json=DRAFT, headers=demo).json()["success"]
+    assert client.post(PATH, json=DRAFT, headers=demo).status_code == 201
+    assert client.get(PATH + "?manage=true", headers=member).status_code == 403
+    assert client.get(PATH + "?manage=true", headers=admin).json() == client.get(PATH + "?manage=true", headers=demo).json()
     for route in (PATH, PROBE):
-        assert client.post(route, json={**SAVED, "default_model": "other"}, headers=demo).status_code == 403
+        assert client.post(route, json={**SAVED, "default_model": "other"}, headers=demo).status_code == 400
     demo_detail = client.get(PATH + "/team-cloud", headers=demo)
     assert "text-b" not in demo_detail.text and demo_detail.json()["models"] == []
     result = client.post(PROBE, json=SAVED, headers=demo)
     assert result.json()["success"] and "text-b" not in result.text
     assert json.loads(transport.call_args.args[0].content)["model"] == "text-b"
+    assert client.delete(PATH + "/team-cloud", headers=demo).status_code == 204
+
+
+LOCAL = {**DRAFT, "provider": "local-team", "is_enterprise_local": True,
+         "api_key": "", "base_url": "http://10.20.1.30:8080/v1"}
+
+
+def test_enterprise_keyless_connection_and_chat_never_inherit_a_key(client, admin, db_session, transport, monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "not-this-key")
+    monkeypatch.setenv("OPENAI_ORG_ID", "not-this-org")
+    monkeypatch.setenv("OPENAI_PROJECT_ID", "not-this-project")
+    assert client.post(PROBE, json=LOCAL, headers=admin).json()["success"]
+    assert "authorization" not in transport.call_args.args[0].headers
+    assert client.get(PATH + "/local-team", headers=admin).status_code == 400
+    saved = client.post(PATH, json=LOCAL, headers=admin).json()
+    assert saved["configured"] and saved["is_enterprise_local"] and not saved["requires_api_key"]
+    assert saved["masked_api_key"] is None and saved["base_url"] == LOCAL["base_url"]
+    create_user(db_session, "member")
+    assert client.get(PATH + "/local-team", headers=auth_headers("member")).json()["base_url"] == ""
+    assert client.post(PROBE, json={"provider": "local-team"}, headers=admin).json()["success"]
+    model = get_llm_client("local-team", db_session)
+    assert model.chat([{"role": "user", "content": "ok"}], "text-a") == "OK"
+    assert "authorization" not in transport.call_args.args[0].headers
+    assert "openai-organization" not in transport.call_args.args[0].headers
+    assert "openai-project" not in transport.call_args.args[0].headers
+    assert str(transport.call_args.args[0].url) == LOCAL["base_url"] + "/chat/completions"
+    assert client.delete(PATH + "/local-team", headers=admin).status_code == 204
+    again = {**DRAFT, "provider": "local-team"}
+    assert client.post(PATH, json=again, headers=admin).json()["requires_api_key"]
+
+
+def test_enterprise_encrypted_keys_are_bound_to_their_address(client, admin, db_session, transport):
+    local = {**LOCAL, "base_url": "https://models.internal.example/v1", "api_key": "local-credential"}
+    assert client.post(PATH, json=local, headers=admin).status_code == 201
+    assert db_session.scalar(select(ProviderCredential)).api_key.startswith("gateway:v1:")
+    assert client.post(PROBE, json={"provider": "local-team"}, headers=admin).json()["success"]
+    assert transport.call_args.args[0].headers["authorization"] == "Bearer local-credential"
+    transport.reset_mock()
+    for route in (PROBE, PATH):
+        for update in ({"is_enterprise_local": False}, {"base_url": "https://other.example/v1"}):
+            assert client.post(route, json={"provider": "local-team", **update}, headers=admin).status_code == 400
+    transport.assert_not_called()
+
+
+def test_local_platform_rejects_metadata_invalid_targets_and_builtin_replacement(client, admin, transport):
+    for updates in (
+        {"base_url": "https://169.254.169.254/v1"}, {"base_url": "http://[fd00:ec2::254]/v1"},
+        {"base_url": "https://metadata.google.internal/v1"}, {"base_url": "http://remote.example/v1"},
+        {"base_url": "https://0xa9fea9fe/v1"}, {"base_url": "http://1.1.1.1/v1"},
+        {"base_url": "http://[::1]example.com/v1"}, {"base_url": "http://10.0.0.1./v1"},
+        {"api_key": "do-not-send-over-network"}, {"base_url": "http://127.0.0.1:8080/v1/chat/completions"},
+        {"provider": "ollama", "create_only": False}, {"provider": "openai", "is_custom": False, "create_only": False},
+    ):
+        for route in (PROBE, PATH):
+            assert client.post(route, json={**LOCAL, **updates}, headers=admin).status_code == 400
+    transport.assert_not_called()
+
+
+def test_model_and_platform_removal_respects_session_dependencies(client, admin, db_session):
+    assert client.post(PATH, json=DRAFT, headers=admin).status_code == 201
+    assert client.post(PATH, json={**SAVED, "models": []}, headers=admin).status_code == 400
+    create_user(db_session, "member")
+    member = auth_headers("member")
+    session = client.post("/api/sessions", json=SAVED, headers=member).json()
+    catalog = client.get(PATH + "?manage=true", headers=admin).json()["providers"]
+    entry = next(p for p in catalog if p["provider"] == SAVED["provider"])
+    assert entry["deletion_blocked_reason"] and list(entry["locked_models"]) == ["text-b"]
+    assert "locked_models" not in client.get(PATH + "/team-cloud", headers=member).json()
+    edit = {**SAVED, "models": ["text-a", "new-model"]}
+    assert client.post(PATH, json=edit, headers=admin).status_code == 409
+    assert client.delete(PATH + "/team-cloud", headers=admin).status_code == 409
+    assert client.delete(f"/api/sessions/{session['id']}", headers=member).status_code == 204
+    updated = client.post(PATH, json=edit, headers=admin).json()
+    assert updated["models"] == edit["models"] and updated["default_model"] == "text-a"
+    assert client.delete(PATH + "/team-cloud", headers=admin).status_code == 204
+
+
+def test_bound_scan_platform_cannot_be_reset_or_lose_models(client, admin, db_session):
+    from app.schemas.image_recognition import ImageRecognitionConfig
+    from app.services.system_setting_service import SystemSettingService
+
+    settings = SystemSettingService(db_session)
+    settings.set_business_sensitive_config("openrouter", "custom-business")
+    settings.set_image_recognition_config(ImageRecognitionConfig(provider="openrouter", model="custom-vision"))
+    provider = {"provider": "openrouter", "models": ["custom-business", "custom-vision"]}
+    assert client.post(PATH, json=provider, headers=admin).status_code == 201
+    for model in provider["models"]:
+        assert client.post(PATH, json={**provider, "models": [model]}, headers=admin).status_code == 409
+    assert client.delete(PATH + "/openrouter", headers=admin).status_code == 409
 
 
 def test_reject_invalid_drafts_before_network_or_write(client, db_session, admin, transport):

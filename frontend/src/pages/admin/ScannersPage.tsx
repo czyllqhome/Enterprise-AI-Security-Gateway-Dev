@@ -27,15 +27,14 @@ export function ScannersPage() {
   const [pending, setPending] = useState<Area | null>(null);
   const busy = pending !== null;
   const piiConfig = demo ? null : data?.pii_config;
-  const businessConfig = data?.business_sensitive_config;
-  const enterprise = !demo && selectedProvider === "enterprise";
+  const businessConfig = demo ? null : data?.business_sensitive_config;
+  const enterprise = selectedProvider === "enterprise";
   const connection = businessConfig?.enterprise;
   const baseUrl = enterpriseUrl.trim().replace(/\/+$/, "");
   const reuseKey = connection?.has_api_key && baseUrl === connection.base_url;
   const businessOptions = businessConfig?.options ?? [];
   const businessModelOptions = businessOptions.filter((option) => option.provider === selectedProvider);
-  const providers = [...new Set(businessOptions.map((option) => option.provider))]
-    .filter((provider) => !demo || provider !== "enterprise");
+  const providers = [...new Set(businessOptions.map((option) => option.provider))];
 
   useEffect(() => {
     let active = true;
@@ -53,11 +52,11 @@ export function ScannersPage() {
       setPiiEngine(result.pii_config.engine);
       setPiiThreshold(result.pii_config.threshold ?? 0.5);
     }
-    if ((!area || area === "business") && result.business_sensitive_config) {
+    if (!demo && (!area || area === "business") && result.business_sensitive_config) {
       setSelectedProvider(result.business_sensitive_config.provider);
       setEnterpriseKey("");
       setEnterpriseUrl(result.business_sensitive_config.enterprise?.base_url ?? "");
-      if (!demo) setSelectedModel(result.business_sensitive_config.model);
+      setSelectedModel(result.business_sensitive_config.model);
     }
   }
 
@@ -93,7 +92,7 @@ export function ScannersPage() {
     setEnterpriseKey("");
     setEnterpriseUrl(connection?.base_url ?? "");
     setSelectedProvider(provider);
-    if (!demo) setSelectedModel(provider === businessConfig?.provider ? businessConfig.model
+    setSelectedModel(provider === businessConfig?.provider ? businessConfig.model
       : businessOptions.find((item) => item.provider === provider)?.model ?? "");
   }
 
@@ -212,28 +211,25 @@ export function ScannersPage() {
               <span className={`audit-result ${businessConfig.configured ? "allowed" : "review"}`}>
                 {businessConfig.configured ? "已配置" : "未配置"}
               </span>
-              {demo ? <p>识别平台：{platformName(businessConfig.provider)}</p> :
-                <p>当前模型：{businessConfig.provider} / {businessConfig.model}</p>}
-              {!demo && <details><summary>运行详情</summary><p>{businessConfig.detail}</p></details>}
+              <p>当前模型：{businessConfig.provider} / {businessConfig.model}</p>
+              <details><summary>运行详情</summary><p>{businessConfig.detail}</p></details>
             </div>
             <form className={enterprise ? "business-controls enterprise-controls" : "business-controls"}
               onChange={() => { if (status?.area === "business") setStatus(null); }}
               onSubmit={(event) => {
                 event.preventDefault();
-                if (demo && selectedProvider === "enterprise") return;
                 save("business", {
                   provider: selectedProvider,
-                  ...(!demo && { model: selectedModel.trim() }),
+                  model: selectedModel.trim(),
                   ...(enterprise && { base_url: baseUrl, api_key: enterpriseKey.trim() || undefined }),
-                }, demo ? "商务敏感内容识别平台已更新。" : "商务敏感内容识别模型已更新。");
+                }, "商务敏感内容识别模型已更新。");
               }}>
               <label>提供商
                 <select value={selectedProvider} disabled={busy} onChange={(event) => setBusinessProvider(event.target.value as BusinessProvider)}>
-                  {demo && businessConfig.provider === "enterprise" && <option value="enterprise" disabled>{platformName("enterprise")}</option>}
                   {providers.map((provider) => <option key={provider} value={provider}>{platformName(provider)}</option>)}
                 </select>
               </label>
-              {demo ? <p>{selectedProvider === "enterprise" ? "由管理员配置。" : "自动使用平台默认模型。"}</p> : enterprise ? <>
+              {enterprise ? <>
                 <label>模型 ID
                   <input required disabled={busy} value={selectedModel} maxLength={128} placeholder="输入已部署的微调模型 ID"
                     onChange={(event) => setSelectedModel(event.target.value)} />
@@ -260,9 +256,9 @@ export function ScannersPage() {
                   <p>接口需兼容 OpenAI Chat Completions 并支持 JSON 输出。保存后，网关会将待审核的聊天和附件文本发送到此地址。</p>
                   {!connection?.key_encryption_enabled && <p className="rule-warning">当前环境会明文保存密钥。请先在服务器配置密钥加密，再录入真实密钥。</p>}
                 </div>}
-                <button className="secondary-btn" type="submit" disabled={busy || (demo && selectedProvider === "enterprise")
-                  || (enterprise && (!selectedModel.trim() || !baseUrl || (!reuseKey && !enterpriseKey.trim())))}>
-                  {pending === "business" ? "保存中…" : demo ? "保存平台" : "保存模型"}
+                <button className="secondary-btn" type="submit" disabled={busy ||
+                  (enterprise && (!selectedModel.trim() || !baseUrl || (!reuseKey && !enterpriseKey.trim())))}>
+                  {pending === "business" ? "保存中…" : "保存模型"}
                 </button>
               </div>
             </form>

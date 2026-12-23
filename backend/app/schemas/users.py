@@ -51,3 +51,8 @@ class MicrosoftUserCreateRequest(BaseModel):
 class AdminUserResponse(UserResponse):
     tenant_id: str | None = None
     object_id: str | None = None
+
+
+class AdminUserPage(BaseModel):
+    items: list[AdminUserResponse]
+    total: int

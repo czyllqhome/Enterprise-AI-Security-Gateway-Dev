@@ -1,5 +1,6 @@
-import { useEffect, useRef, useState } from "react";
-import { UserPlus } from "lucide-react";
+import { useRef, useState } from "react";
+import { RefreshCw, Search, UserPlus } from "lucide-react";
+import { AdminPagination, AuthSourceFilter, useAdminPage } from "./AdminPagination";
 import { useAuth } from "../../state/AuthContext";
 import { apiFetch } from "../../api/client";
 import type { User } from "../../api/types";
@@ -16,24 +17,17 @@ type DialogAction = { type: "create" } | { type: "reset" | "delete"; user: User 
 
 export function UsersPage() {
   const { user: currentUser, refreshMe } = useAuth();
-  const [users, setUsers] = useState<User[]>([]);
+  const { page, loading, error: loadError, search, setSearch, filters, setFilter, refresh, pager } = useAdminPage<User>(
+    "/api/admin/users", { params: { paged: "true" }, errorMessage: "用户加载失败，请刷新重试。" },
+  );
+  const users = loading || loadError ? [] : page.items;
   const [action, setAction] = useState<DialogAction | null>(null);
   const [authSource, setAuthSource] = useState("local");
   const [status, setStatus] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const inFlight = useRef(false);
-  const [loading, setLoading] = useState(true);
   const [updating, setUpdating] = useState<number | null>(null);
-
-  useEffect(() => {
-    loadUsers().catch((exc) => setStatus(exc instanceof Error ? exc.message : "用户加载失败。"))
-      .finally(() => setLoading(false));
-  }, []);
-
-  async function loadUsers() {
-    setUsers(await apiFetch<User[]>("/api/admin/users"));
-  }
 
   function openDialog(next: DialogAction) {
     setStatus("");
@@ -51,7 +45,6 @@ export function UsersPage() {
     try {
       if (action.type === "delete") {
         await apiFetch<void>(`/api/admin/users/${action.user.id}`, { method: "DELETE" });
-        setUsers((items) => items.filter((item) => item.id !== action.user.id));
         setStatus("用户已删除，历史日志和业务数据已保留。");
       } else if (action.type === "reset") {
         await apiFetch<User>(`/api/admin/users/${action.user.id}/reset-password`, {
@@ -71,9 +64,7 @@ export function UsersPage() {
         setStatus("用户已创建。");
       }
       setAction(null);
-      if (action.type !== "reset") {
-        try { await loadUsers(); } catch { setStatus("操作已完成，但列表刷新失败，请刷新页面。"); }
-      }
+      if (action.type !== "reset") refresh();
     } catch (exc) {
       setError(exc instanceof Error ? exc.message : "操作失败，请重试。");
     } finally {
@@ -91,7 +82,7 @@ export function UsersPage() {
         body: JSON.stringify(payload),
       });
       if (user.id === currentUser?.id && !canViewAdmin(await refreshMe())) return;
-      await loadUsers();
+      refresh();
     } catch (exc) {
       setStatus(exc instanceof Error ? exc.message : "用户信息更新失败。");
     } finally {
@@ -111,7 +102,16 @@ export function UsersPage() {
       </PageTitle>
       {status && <div className="status-line" role="status">{status}</div>}
       <section className="panel admin-data-panel">
-        <h2>用户列表 {!loading && <small>{users.length} 人</small>}</h2>
+        <h2>用户列表 {!loading && !loadError && <small>{page.total} 人</small>}</h2>
+        <div className="log-toolbar">
+          <label className="audit-search">
+            <Search size={16} aria-hidden="true" />
+            <input type="search" aria-label="搜索用户" placeholder="按用户名或显示名称搜索" maxLength={128}
+              value={search} onChange={(event) => setSearch(event.target.value)} />
+          </label>
+          <AuthSourceFilter value={filters.auth_source} onChange={(value) => setFilter("auth_source", value)} />
+          <button className="secondary-btn" onClick={refresh} disabled={loading}><RefreshCw size={15} /> 刷新</button>
+        </div>
         <div className="audit-table-scroll">
           <table className="audit-table users-table" aria-label="用户列表">
             <thead><tr>
@@ -159,7 +159,9 @@ export function UsersPage() {
           </table>
         </div>
         {loading ? <p role="status" className="empty-copy">正在加载用户…</p>
-          : !users.length && !status && <p className="empty-copy">暂无用户。</p>}
+          : loadError ? <p role="alert" className="empty-copy">{loadError}</p>
+          : !users.length && <p className="empty-copy">{search || filters.auth_source ? "没有符合当前筛选条件的用户。" : "暂无用户。"}</p>}
+        <AdminPagination {...pager} />
       </section>
       {action?.type === "create" && (
         <ActionDialog {...dialogProps} title="创建用户" confirm={busy ? "创建中…" : "创建用户"}>

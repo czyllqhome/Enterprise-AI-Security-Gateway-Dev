@@ -71,10 +71,17 @@ it.runIf(Boolean(password && process.env.TOPIC_TEST_API === api && /^http:\/\/12
     page.unmount();
     for (const url of urls) {
       const logPage = render(<AuthProvider><MemoryRouter initialEntries={[url]}><LogsPage /></MemoryRouter></AuthProvider>);
-      const table = await screen.findByRole("table", {}, { timeout: 10000 });
-      const rows = within(table).getAllByRole("row").slice(1);
-      expect(rows).toHaveLength(cases.length);
-      const texts = rows.map((row) => row.querySelector(".prompt-content")?.textContent);
+      const texts: (string | null | undefined)[] = [];
+      for (let number = 1; texts.length < cases.length; number++) {
+        await screen.findByText(`第 ${number} 页 · 共 ${cases.length} 条`, {}, { timeout: 10000 });
+        const table = await screen.findByRole("table", {}, { timeout: 10000 });
+        const rows = within(table).getAllByRole("row").slice(1);
+        expect(rows.length).toBeGreaterThan(0);
+        expect(rows.length).toBeLessThanOrEqual(20);
+        texts.push(...rows.map((row) => row.querySelector(".prompt-content")?.textContent));
+        if (texts.length < cases.length) fireEvent.click(screen.getByRole("button", { name: "下一页" }));
+      }
+      expect(texts).toHaveLength(cases.length);
       for (const sample of cases) expect(texts).toContain(sample.prompt);
       logPage.unmount();
     }

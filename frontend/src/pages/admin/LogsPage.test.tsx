@@ -8,6 +8,13 @@ import { LogsPage } from "./LogsPage";
 vi.mock("../../api/client", () => ({ apiFetch: vi.fn() }));
 vi.mock("../../state/AuthContext", () => ({ useDemoAdmin: () => false }));
 const api = vi.mocked(apiFetch);
+function expectSearch(path: string, keyword: string, filters = {}, offset = 0) {
+  const [url, request] = api.mock.calls[api.mock.calls.length - 1];
+  expect(url).toBe(path + "/search");
+  expect(request?.method).toBe("POST");
+  expect(JSON.parse(String(request?.body))).toEqual({ limit: 20, offset, keyword, ...filters });
+}
+
 const base: LogEntry = {
   id: 1, session_id: 1, message_id: null, scan_event_id: null,
   username: "ms_c86fad7983c44359aaeba2a40c7f1f6f", display_name: "Erik Z Chen", auth_source: "microsoft",
@@ -44,8 +51,10 @@ it.each([
 ])("filters by display name, original username or login method: %s", async (keyword, prompt) => {
   render(<LogsPage />);
   await screen.findByText("Erik Z Chen");
+  api.mockResolvedValueOnce({ items: logs.filter(log => log.sanitized_content === prompt), total: 1 });
   fireEvent.change(screen.getByLabelText("搜索 Prompt 日志"), { target: { value: keyword } });
-  expect(screen.getByText(prompt)).toBeTruthy();
+  await waitFor(() => expectSearch("/api/logs", keyword));
+  expect(await screen.findByText(prompt)).toBeTruthy();
   for (const log of logs.filter((log) => log.sanitized_content !== prompt)) {
     expect(screen.queryByText(log.sanitized_content)).toBeNull();
   }
@@ -64,8 +73,10 @@ it("lets admins reopen a batch from the prompt log list", async () => {
   render(<LogsPage />);
   const link = await screen.findByRole("link", { name: "会话 #17" });
   expect(link.getAttribute("href")).toBe("/admin/logs?session_id=17");
+  api.mockResolvedValueOnce({ items: [{ ...base, session_id: 17 }], total: 1 });
   fireEvent.change(screen.getByLabelText("搜索 Prompt 日志"), { target: { value: "#17" } });
-  expect(screen.getByText(base.sanitized_content)).toBeTruthy();
+  await waitFor(() => expectSearch("/api/logs", "#17"));
+  expect(await screen.findByText(base.sanitized_content)).toBeTruthy();
   expect(screen.queryByText("Local user prompt")).toBeNull();
 });
 
@@ -75,9 +86,11 @@ it("shows topic names and supports searching readable names or original codes", 
   render(<LogsPage />);
   const hit = await screen.findByText("政治话题、毒品相关、BAN_TOPIC:future-topic、PERSON");
   expect(hit.title).toBe(codes.join("、"));
+  api.mockResolvedValue({ items: [{ ...base, detected_entity_types: codes }], total: 1 });
   for (const keyword of ["政治话题", "毒品", "BAN_TOPIC:drugs", "BAN_TOPIC:politics"]) {
     fireEvent.change(screen.getByLabelText("搜索 Prompt 日志"), { target: { value: keyword } });
-    expect(screen.getByText(base.sanitized_content)).toBeTruthy();
+    await waitFor(() => expectSearch("/api/logs", keyword));
+    expect(await screen.findByText(base.sanitized_content)).toBeTruthy();
     expect(screen.queryByText(logs[1].sanitized_content)).toBeNull();
   }
 });
@@ -87,14 +100,36 @@ it("scopes log requests to the linked session, including decision filters, and c
   render(<MemoryRouter initialEntries={["/admin/logs?session_id=123"]}><LogsPage /></MemoryRouter>);
   expect(await screen.findByText("会话 #123")).toBeTruthy();
   await screen.findByText(base.sanitized_content);
-  expect(api).toHaveBeenLastCalledWith("/api/logs?session_id=123");
+  expect(api).toHaveBeenLastCalledWith("/api/logs?limit=20&offset=0&paged=true&session_id=123");
   fireEvent.change(screen.getByLabelText("按处理结果筛选"), { target: { value: "blocked" } });
   await screen.findByText(base.sanitized_content);
-  expect(api).toHaveBeenLastCalledWith("/api/logs?session_id=123&decision=blocked");
+  expect(api).toHaveBeenLastCalledWith("/api/logs?limit=20&offset=0&paged=true&session_id=123&decision=blocked");
   fireEvent.click(screen.getByRole("link", { name: "返回全部日志" }));
   await screen.findByText(logs[1].sanitized_content);
-  expect(api).toHaveBeenLastCalledWith("/api/logs");
+  expect(api).toHaveBeenLastCalledWith("/api/logs?limit=20&offset=0&paged=true");
   expect(screen.queryByText("会话 #123")).toBeNull();
+});
+
+it("retrieves older pages and restarts filtered searches on page one", async () => {
+  api.mockResolvedValueOnce({ items: [base], total: 21 })
+    .mockResolvedValueOnce({ items: [logs[1]], total: 21 })
+    .mockResolvedValueOnce({ items: [base], total: 1 })
+    .mockResolvedValueOnce({ items: [{ ...base, sanitized_content: "older result" }], total: 1 });
+  render(<LogsPage />);
+  await screen.findByText("第 1 页 · 共 21 条");
+  fireEvent.click(screen.getByRole("button", { name: "下一页" }));
+  await screen.findByText("Administrator");
+  expect(api).toHaveBeenLastCalledWith("/api/logs?limit=20&offset=20&paged=true");
+  expect((screen.getByRole("button", { name: "下一页" }) as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.change(screen.getByLabelText("按登录方式筛选"), { target: { value: "microsoft" } });
+  await screen.findByText("Erik Z Chen");
+  expect(api).toHaveBeenLastCalledWith("/api/logs?limit=20&offset=0&paged=true&auth_source=microsoft");
+  const input = screen.getByLabelText("搜索 Prompt 日志");
+  fireEvent.change(input, { target: { value: "old" } });
+  fireEvent.change(input, { target: { value: "older" } });
+  await screen.findByText("older result");
+  expect(api).toHaveBeenCalledTimes(4);
+  expectSearch("/api/logs", "older", { auth_source: "microsoft" });
 });
 
 it("does not silently fetch all logs for an invalid session link", async () => {
@@ -119,7 +154,7 @@ it("opens a direct attachment audit link and distinguishes revoked files from bl
   render(<MemoryRouter initialEntries={["/admin/logs?tab=attachments"]}><LogsPage /></MemoryRouter>);
   const row = within((await screen.findByText("附件 #62")).closest("tr")!);
   expect(api).toHaveBeenCalledTimes(1);
-  expect(api).toHaveBeenCalledWith("/api/logs/attachments?limit=25&offset=0");
+  expect(api).toHaveBeenCalledWith("/api/logs/attachments?limit=20&offset=0");
   for (const value of ["已拦截", "已移除", "测试账号", "PDF", "1.25 秒", "电子邮箱", "自定义商务 · 内部项目代号", "第 2 页"]) {
     expect(row.getByText(value)).toBeTruthy();
   }
@@ -141,12 +176,13 @@ it("filters the first attachment request by linked uploader and keeps edits out 
   const search = screen.getByLabelText("搜索附件审核日志") as HTMLInputElement;
   expect(search.value).toBe("uat_dec23");
   await screen.findByText("附件 #62");
-  expect(api).toHaveBeenCalledExactlyOnceWith("/api/logs/attachments?limit=25&offset=0&keyword=uat_dec23");
+  expect(api).toHaveBeenCalledTimes(1);
+  expectSearch("/api/logs/attachments", "uat_dec23");
   fireEvent.change(search, { target: { value: "other user" } });
-  await waitFor(() => expect(api).toHaveBeenLastCalledWith("/api/logs/attachments?limit=25&offset=0&keyword=other+user"));
+  await waitFor(() => expectSearch("/api/logs/attachments", "other user"));
   expect(screen.getByText(query)).toBeTruthy();
   fireEvent.change(search, { target: { value: "" } });
-  await waitFor(() => expect(api).toHaveBeenLastCalledWith("/api/logs/attachments?limit=25&offset=0"));
+  await waitFor(() => expect(api).toHaveBeenLastCalledWith("/api/logs/attachments?limit=20&offset=0"));
   expect(screen.getByText(query)).toBeTruthy();
 });
 
@@ -159,11 +195,11 @@ it("applies another uploader link on the same attachment tab without carrying ov
   await screen.findByText("附件 #62");
   fireEvent.click(screen.getByRole("button", { name: "下一页" }));
   await screen.findByText("附件 #62");
-  expect(api).toHaveBeenLastCalledWith("/api/logs/attachments?limit=25&offset=25&keyword=uat_dec23");
+  expectSearch("/api/logs/attachments", "uat_dec23", {}, 20);
   fireEvent.click(screen.getByRole("link", { name: "另一批附件" }));
   await screen.findByText("附件 #62");
   expect(screen.getByDisplayValue("qa+team@example.com")).toBeTruthy();
-  expect(api).toHaveBeenLastCalledWith("/api/logs/attachments?limit=25&offset=0&keyword=qa%2Bteam%40example.com");
+  expectSearch("/api/logs/attachments", "qa+team@example.com");
 });
 
 it("paginates and filters attachment history on the server, restarting at page one", async () => {
@@ -173,12 +209,12 @@ it("paginates and filters attachment history on the server, restarting at page o
   await screen.findByText("附件 #62");
   fireEvent.click(screen.getByRole("button", { name: "下一页" }));
   await screen.findByText("附件 #62");
-  expect(api).toHaveBeenLastCalledWith("/api/logs/attachments?limit=25&offset=25");
+  expect(api).toHaveBeenLastCalledWith("/api/logs/attachments?limit=20&offset=20");
   fireEvent.change(screen.getByLabelText("按审核结果筛选"), { target: { value: "block" } });
   await screen.findByText("附件 #62");
-  expect(api).toHaveBeenLastCalledWith("/api/logs/attachments?limit=25&offset=0&decision=block");
+  expect(api).toHaveBeenLastCalledWith("/api/logs/attachments?limit=20&offset=0&decision=block");
   fireEvent.change(screen.getByLabelText("搜索附件审核日志"), { target: { value: "#62" } });
-  await waitFor(() => expect(api).toHaveBeenLastCalledWith("/api/logs/attachments?limit=25&offset=0&keyword=%2362&decision=block"));
+  await waitFor(() => expectSearch("/api/logs/attachments", "#62", { decision: "block" }));
 });
 
 it("does not expose internal errors in the attachment audit", async () => {

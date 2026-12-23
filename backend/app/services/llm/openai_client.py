@@ -1,3 +1,5 @@
+from urllib.parse import urlsplit
+
 from openai import (
     APIConnectionError, APIError, APITimeoutError, AuthenticationError, BadRequestError, DefaultHttpxClient, OpenAI,
 )
@@ -26,8 +28,11 @@ class OpenAIClient(BaseLLMClient):
             api_key=api_key,
             base_url=base_url,
             default_headers=default_headers,
-            http_client=DefaultHttpxClient(follow_redirects=False),
+            http_client=DefaultHttpxClient(follow_redirects=False, trust_env=not base_url.lower().startswith("http://")),
         )
+        if urlsplit(base_url).hostname != "api.openai.com":
+            # The SDK inherits these headers from the gateway process by default.
+            self.client.organization = self.client.project = None
 
     def chat(self, messages: list[dict], model: str) -> str:
         try:

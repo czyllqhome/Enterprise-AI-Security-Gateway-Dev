@@ -9,7 +9,6 @@ from ..core.config import get_settings
 from ..models.provider_credential import ProviderCredential
 from ..schemas.providers import ProviderConnectionResult
 from .llm.bedrock_client import BedrockClient
-from .provider_credential_service import UnsupportedProviderError
 
 
 _TEST_PROMPT = "Reply only with OK."
@@ -27,9 +26,11 @@ def _test_http(draft: ProviderCredential) -> str | None:
         body.update({"think": False, "options": {"num_predict": 8}})
     else:
         path = "/chat/completions"
-        headers["Authorization"] = f"Bearer {draft.api_key}"
+        if draft.api_key:
+            headers["Authorization"] = f"Bearer {draft.api_key}"
         body["max_completion_tokens" if draft.provider == "openai" else "max_tokens"] = 8
-    with httpx.Client(follow_redirects=False, timeout=_TIMEOUT_SECONDS) as client:
+    with httpx.Client(follow_redirects=False, timeout=_TIMEOUT_SECONDS,
+                      trust_env=not draft.base_url.lower().startswith("http://")) as client:
         with client.stream("POST", draft.base_url + path, json=body, headers=headers) as response:
             if response.is_redirect:
                 return "平台返回了重定向，请直接填写最终接口地址。"
@@ -73,8 +74,7 @@ def _test_bedrock(model: str) -> str | None:
 
 
 def check_provider_connection(draft: ProviderCredential) -> ProviderConnectionResult:
-    if draft.provider not in {"bedrock", "ollama"} and not draft.api_key:
-        raise UnsupportedProviderError("请先填写 API 密钥。")
+    # The service has already checked whether this platform needs a key.
     started = time.monotonic()
     try:
         error = _test_bedrock(draft.default_model) if draft.provider == "bedrock" else _test_http(draft)
