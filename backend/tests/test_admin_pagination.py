@@ -13,7 +13,8 @@ from app.models.user_management_log import UserManagementLog
 def fetch(client, path="/api/logs", **params):
     if "keyword" in params:
         params.pop("paged", None)
-        response = client.post(path + "/search", headers=auth_headers("auditor"), json=params)
+        page = {name: params.pop(name) for name in ("limit", "offset") if name in params}
+        response = client.post(path + "/search", headers=auth_headers("auditor"), params=page, json=params)
     else:
         response = client.get(path, headers=auth_headers("auditor"), params=params)
     assert response.status_code == 200, response.text
@@ -126,6 +127,9 @@ def test_admin_lists_reject_invalid_filters_and_non_admins(client, db_session):
         assert client.post(path + "/search", headers=auth_headers("member"), json={"keyword": "auditor"}).status_code == 403
         for invalid in ({"offset": -1}, {"limit": 1001}, {"auth_source": "other"}):
             assert client.get(path, headers=auth_headers("auditor"), params=invalid).status_code == 422
+            if "auth_source" not in invalid:
+                assert client.post(path + "/search", headers=auth_headers("auditor"), params=invalid,
+                                   json={"keyword": "public"}).status_code == 422
         for keyword in ("", "  ", "a" * 129, "a\x00b"):
             result = client.post(path + "/search", headers=auth_headers("auditor"), json={"keyword": keyword})
             assert result.status_code == 422

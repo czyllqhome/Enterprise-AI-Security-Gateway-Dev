@@ -44,8 +44,10 @@ def list_logs(
 @router.post("/search", response_model=PromptLogPage)
 def search_logs(
     query: PromptLogSearch, _: User = Depends(require_admin), db: Session = Depends(get_db),
+    limit: int = Query(default=20, ge=1, le=500),
+    offset: int = Query(default=0, ge=0, le=2_147_483_647),
 ):
-    return LogService(db).list_logs(paged=True, **query.model_dump())
+    return LogService(db).list_logs(paged=True, limit=limit, offset=offset, **query.model_dump())
 
 
 def _audit_location(value: str) -> str:
@@ -164,8 +166,10 @@ def list_attachment_logs(
 @router.post("/attachments/search", response_model=AttachmentLogPage)
 def search_attachment_logs(
     query: AttachmentLogSearch, user: User = Depends(require_admin), db: Session = Depends(get_db),
+    limit: int = Query(default=20, ge=1, le=100),
+    offset: int = Query(default=0, ge=0, le=2_147_483_647),
 ):
-    return list_attachment_logs(_=user, db=db, **query.model_dump())
+    return list_attachment_logs(_=user, db=db, limit=limit, offset=offset, **query.model_dump())
 
 
 @router.get("/user-management", response_model=UserManagementLogPage)
@@ -199,5 +203,7 @@ def list_user_management_logs(
 @router.post("/user-management/search", response_model=UserManagementLogPage)
 def search_user_management_logs(
     query: UserManagementLogSearch, user: User = Depends(require_admin), db: Session = Depends(get_db),
+    limit: int = Query(default=20, ge=1, le=500),
+    offset: int = Query(default=0, ge=0, le=2_147_483_647),
 ):
-    return list_user_management_logs(_=user, db=db, **query.model_dump())
+    return list_user_management_logs(_=user, db=db, limit=limit, offset=offset, **query.model_dump())

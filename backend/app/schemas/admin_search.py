@@ -9,8 +9,6 @@ class AdminSearch(BaseModel):
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
     keyword: str = Field(min_length=1, max_length=128, pattern=r"^[^\x00]+$")
     auth_source: Literal["local", "microsoft"] | None = None
-    limit: int = Field(default=20, ge=1, le=500)
-    offset: int = Field(default=0, ge=0, le=2_147_483_647)
 
 
 class PromptLogSearch(AdminSearch):
@@ -19,7 +17,6 @@ class PromptLogSearch(AdminSearch):
 
 
 class AttachmentLogSearch(AdminSearch):
-    limit: int = Field(default=20, ge=1, le=100)
     decision: AttachmentDecision | None = None
 
 

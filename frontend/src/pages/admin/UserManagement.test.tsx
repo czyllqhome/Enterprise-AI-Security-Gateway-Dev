@@ -133,9 +133,9 @@ it("pages the user directory, handles a disappearing final page and searches by 
   fireEvent.change(screen.getByLabelText("搜索用户"), { target: { value: " nobody " } });
   await screen.findByText("没有符合当前筛选条件的用户。");
   const [url, request] = api.mock.calls[api.mock.calls.length - 1];
-  expect(url).toBe("/api/admin/users/search");
+  expect(url).toBe("/api/admin/users/search?limit=20&offset=0");
   expect(request?.method).toBe("POST");
-  expect(JSON.parse(String(request?.body))).toEqual({ limit: 20, offset: 0, keyword: "nobody", auth_source: "microsoft" });
+  expect(JSON.parse(String(request?.body))).toEqual({ keyword: "nobody", auth_source: "microsoft" });
 });
 
 describe("User management logs", () => {
@@ -152,15 +152,15 @@ describe("User management logs", () => {
     fireEvent.change(screen.getByLabelText("按登录方式筛选"), { target: { value: "local" } });
     await waitFor(() => expect(api.mock.calls[api.mock.calls.length - 1]?.[0]).toContain("auth_source=local"));
     fireEvent.change(screen.getByLabelText("搜索用户管理日志"), { target: { value: "alice" } });
-    await waitFor(() => expect(api.mock.calls[api.mock.calls.length - 1]?.[0]).toBe("/api/logs/user-management/search"));
+    await waitFor(() => expect(api.mock.calls[api.mock.calls.length - 1]?.[0]).toBe("/api/logs/user-management/search?limit=20&offset=0"));
     await waitFor(() => expect((screen.getByRole("button", { name: "下一页" }) as HTMLButtonElement).disabled).toBe(false));
     fireEvent.click(screen.getByRole("button", { name: "下一页" }));
     await waitFor(() => {
       const [url, request] = api.mock.calls[api.mock.calls.length - 1];
-      expect(url).toBe("/api/logs/user-management/search");
+      expect(url).toBe("/api/logs/user-management/search?limit=20&offset=20");
       expect(request?.method).toBe("POST");
       expect(JSON.parse(String(request?.body))).toEqual({
-        limit: 20, offset: 20, keyword: "alice", action: "login", result: "failure", auth_source: "local",
+        keyword: "alice", action: "login", result: "failure", auth_source: "local",
       });
     });
     await waitFor(() => expect((screen.getByRole("button", { name: "刷新" }) as HTMLButtonElement).disabled).toBe(false));

@@ -10,9 +10,9 @@ vi.mock("../../state/AuthContext", () => ({ useDemoAdmin: () => false }));
 const api = vi.mocked(apiFetch);
 function expectSearch(path: string, keyword: string, filters = {}, offset = 0) {
   const [url, request] = api.mock.calls[api.mock.calls.length - 1];
-  expect(url).toBe(path + "/search");
+  expect(url).toBe(path + "/search?limit=20&offset=" + offset);
   expect(request?.method).toBe("POST");
-  expect(JSON.parse(String(request?.body))).toEqual({ limit: 20, offset, keyword, ...filters });
+  expect(JSON.parse(String(request?.body))).toEqual({ keyword, ...filters });
 }
 
 const base: LogEntry = {
@@ -130,6 +130,23 @@ it("retrieves older pages and restarts filtered searches on page one", async () 
   await screen.findByText("older result");
   expect(api).toHaveBeenCalledTimes(4);
   expectSearch("/api/logs", "older", { auth_source: "microsoft" });
+});
+
+it("keeps search and session filters in the JSON body while paging in both directions", async () => {
+  api.mockResolvedValue({ items: [base], total: 21 });
+  render(<MemoryRouter initialEntries={["/admin/logs?session_id=123"]}><LogsPage /></MemoryRouter>);
+  await screen.findByText(base.sanitized_content);
+  fireEvent.change(screen.getByLabelText("按处理结果筛选"), { target: { value: "blocked" } });
+  fireEvent.change(screen.getByLabelText("搜索 Prompt 日志"), { target: { value: "敏感示例" } });
+  const filters = { session_id: "123", decision: "blocked" };
+  await waitFor(() => expectSearch("/api/logs", "敏感示例", filters));
+  await screen.findByText(base.sanitized_content);
+  fireEvent.click(screen.getByRole("button", { name: "下一页" }));
+  await screen.findByText("第 2 页 · 共 21 条");
+  await screen.findByText(base.sanitized_content);
+  expectSearch("/api/logs", "敏感示例", filters, 20);
+  fireEvent.click(screen.getByRole("button", { name: "上一页" }));
+  await waitFor(() => expectSearch("/api/logs", "敏感示例", filters));
 });
 
 it("does not silently fetch all logs for an invalid session link", async () => {

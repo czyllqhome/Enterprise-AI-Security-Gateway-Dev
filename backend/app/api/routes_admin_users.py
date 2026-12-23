@@ -39,8 +39,10 @@ def list_users(
 @router.post("/search", response_model=AdminUserPage)
 def search_users(
     query: AdminSearch, _: User = Depends(require_admin), db: Session = Depends(get_db),
+    limit: int = Query(default=20, ge=1, le=500),
+    offset: int = Query(default=0, ge=0, le=2_147_483_647),
 ):
-    return UserService(db).list_users(paged=True, **query.model_dump())
+    return UserService(db).list_users(paged=True, limit=limit, offset=offset, **query.model_dump())
 
 
 @router.post("/microsoft", response_model=AdminUserResponse, status_code=201)

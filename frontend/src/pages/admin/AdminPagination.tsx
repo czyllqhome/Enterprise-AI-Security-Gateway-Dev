@@ -26,13 +26,15 @@ export function useAdminPage<T>(path: string, { initialSearch = "", params, erro
   }, [search, keyword]);
 
   const query = new URLSearchParams({ limit: String(pageSize), offset: String(offset) });
+  const searchFilters: Record<string, string> = { keyword };
   for (const [key, value] of Object.entries({ ...params, ...filters })) {
-    if (value) query.set(key, value);
+    if (!value || key === "limit" || key === "offset") continue;
+    if (!keyword) query.set(key, value);
+    else if (key !== "paged") searchFilters[key] = value;
   }
   // Search text may contain personal information. Keep it out of proxy and server access URLs.
-  const url = keyword ? path + "/search" : path + "?" + query;
-  query.delete("paged");
-  const body = keyword ? JSON.stringify({ ...Object.fromEntries(query), limit: pageSize, offset, keyword }) : undefined;
+  const url = path + (keyword ? "/search?" : "?") + query;
+  const body = keyword ? JSON.stringify(searchFilters) : undefined;
 
   useEffect(() => {
     let active = true;
