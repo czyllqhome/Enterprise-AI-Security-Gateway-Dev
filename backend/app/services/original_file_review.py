@@ -1,7 +1,9 @@
 """Local privacy/safety gate must finish before any remote file review."""
 import re
 from collections import Counter
+from collections.abc import Iterable
 from dataclasses import dataclass, field
+from itertools import chain
 
 from ..schemas.file_review import FileReviewHit, FileReviewResult
 from ..schemas.file_review_runtime import ExtractedSegmentPayload
@@ -81,7 +83,7 @@ def _numbered_body(row: ExtractedSegmentPayload) -> str:
     return ""
 
 
-def _scan_groups(segments: list[ExtractedSegmentPayload]):
+def _scan_groups(segments: Iterable[ExtractedSegmentPayload]):
     """Bound each inference, without truncating rows or joining different worksheets."""
     group = _ScanGroup()
     numbered_sheet = None
@@ -124,7 +126,10 @@ def _scan_groups(segments: list[ExtractedSegmentPayload]):
         yield group
 
 
-def review_local_segments(document, guardrails, enabled_scanners, db, pii_config, checkpoints, rule_policy=None):
+def review_local_segments(
+    document, guardrails, enabled_scanners, db, pii_config, checkpoints, rule_policy=None,
+    *, deferred_segments: Iterable[ExtractedSegmentPayload] = (),
+):
     config = pii_config or PiiConfig()
     file_policy = (rule_policy or RulePolicy()).for_original_file()
     scanners = list(dict.fromkeys("pii" if name == "privacy_filter" else name
@@ -186,7 +191,9 @@ def review_local_segments(document, guardrails, enabled_scanners, db, pii_config
     safety_blocked = False
     count = 0
     chunk_limit = get_settings().pii_file_max_chunks
-    for group in _scan_groups(document.segments):
+    # Consume pending extraction only after the available segments. All segments
+    # share the same limits, scanner checks, checkpoints and failure state.
+    for group in _scan_groups(chain(document.segments, deferred_segments)):
         rows = group.rows
         if count >= chunk_limit:
             pii.failed_locations.append("Local PII scan chunk limit exceeded.")

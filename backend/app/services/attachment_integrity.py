@@ -26,7 +26,10 @@ def review_policy_hash(enabled_scanners: list[str], business_config: dict[str, s
     ))}
     if image_config is not None:
         # Version the visual classifier independently from PDF and Office review.
-        relevant["image_recognition_v2"] = image_config.model_dump(mode="json")
+        # OCR-only checkpoints now store a classification without a transcription.
+        # Do not reuse approvals or checkpoint payloads from the old response schema.
+        key = "image_recognition_ocr_v3" if image_config.mode == "ocr" else "image_recognition_v2"
+        relevant[key] = image_config.model_dump(mode="json")
         # Image OCR and transcriptions also run local custom business checks.
         custom = (rule_policy or RulePolicy()).model_dump(
             include={"custom_business_rules", "personal_business_rules", "business_revision"}, exclude_defaults=True,
