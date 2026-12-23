@@ -10,7 +10,6 @@ except ImportError:  # pragma: no cover - dependency is expected, fallback keeps
 
 from ..core.config import get_settings
 from ..models.chat_log import ChatLog
-from ..models.provider_credential import ProviderCredential
 from ..models.scan_event import ScanEvent
 from ..models.uploaded_file import UploadedFile
 from ..schemas.console import (
@@ -35,8 +34,10 @@ from ..schemas.console import (
     TokenUsageUserSummary,
 )
 from ..schemas.guardrail import GuardrailEntity
+from ..schemas.rule_policy import RulePolicySettings
 from .guardrails.business_sensitive_scanner import BusinessSensitiveResult
 from .guardrails.llm_guard_service import get_guardrail_service
+from .provider_credential_service import ProviderCredentialService
 from .system_setting_service import INPUT_SCANNER_IDS, SystemSettingService
 
 
@@ -155,6 +156,10 @@ class ConsoleService:
         runtime_details = self.guardrail_service.get_scanner_runtime_details(db=self.db)
         enabled_scanners = self.setting_service.get_enabled_scanners()
         enabled_set = set(enabled_scanners)
+        policy = self.setting_service.get_rule_policy()
+        custom_only = not policy.business_model_required
+        business_available = custom_only or availability["business_sensitive"]
+        business_in_use = not custom_only or any(rule.enabled for rule in policy.custom_business_rules)
         scanners = [
             ScannerStatus(
                 id="bancode",
@@ -192,9 +197,10 @@ class ConsoleService:
                 id="business_sensitive",
                 name="Business Sensitive",
                 enabled="business_sensitive" in enabled_set,
-                available=availability["business_sensitive"],
-                active="business_sensitive" in enabled_set and availability["business_sensitive"],
-                detail=runtime_details["Business Sensitive"],
+                available=business_available,
+                active="business_sensitive" in enabled_set and business_available and business_in_use,
+                detail=("内置类型均已关闭，仅匹配启用的本地商务关键词。" if custom_only
+                        else runtime_details["Business Sensitive"]),
             ),
             ScannerStatus(
                 id="custom_regex",
@@ -217,6 +223,7 @@ class ConsoleService:
             scanners=scanners,
             enabled_scanners=enabled_scanners,
             strict_mode=self.setting_service.get_scanner_strict_mode(),
+            rule_policy=policy,
             business_sensitive_config=self.get_business_sensitive_config(),
             pii_config={
                 **self.guardrail_service.pii_metadata(self.setting_service.get_pii_config()),
@@ -230,10 +237,11 @@ class ConsoleService:
         self.setting_service.set_pii_config(config)
         return self.get_scanners()
 
-    def update_scanners(self, enabled_scanners: list[str], strict_mode: bool | None = None) -> ConsoleScannersResponse:
-        self.setting_service.set_enabled_scanners(enabled_scanners)
-        if strict_mode is not None:
-            self.setting_service.set_scanner_strict_mode(strict_mode)
+    def update_scanners(
+        self, enabled_scanners: list[str] | None = None, strict_mode: bool | None = None,
+        rule_policy: RulePolicySettings | None = None,
+    ) -> ConsoleScannersResponse:
+        self.setting_service.update_scanners(enabled_scanners, strict_mode, rule_policy)
         return self.get_scanners()
 
     def get_business_sensitive_config(self) -> BusinessSensitiveScannerConfig:
@@ -244,12 +252,15 @@ class ConsoleService:
             provider=config["provider"],
             model=config["model"],
             options=self.setting_service.get_business_sensitive_options(),
+            enterprise=self.setting_service.get_enterprise_business_connection(),
             configured=availability["business_sensitive"],
             detail=runtime_details["Business Sensitive"],
         )
 
-    def update_business_sensitive_config(self, provider: str, model: str | None = None) -> ConsoleScannersResponse:
-        self.setting_service.set_business_sensitive_config(provider=provider, model=model)
+    def update_business_sensitive_config(
+        self, provider: str, model: str | None = None, **connection: str | None,
+    ) -> ConsoleScannersResponse:
+        self.setting_service.set_business_sensitive_config(provider=provider, model=model, **connection)
         # The business-sensitive scanner resolves its runtime from the database on each request and
         # caches clients by runtime configuration. Rebuilding the entire guardrail service here also
         # reloads local Privacy Filter and Qwen3Guard models, turning a settings save into a long,
@@ -854,8 +865,11 @@ class ConsoleService:
         uploaded_files: list[UploadedFile],
         logs: list[ChatLog],
     ) -> DashboardGovernanceSnapshot:
-        scanners = self.get_scanners().scanners
-        configured_providers = int(self.db.scalar(select(func.count(ProviderCredential.id))) or 0)
+        scanners = [rule for rule in self.get_scanners().scanners if rule.id in INPUT_SCANNER_IDS]
+        configured_providers = sum(
+            provider.updated_at is not None and provider.configured
+            for provider in ProviderCredentialService(self.db).list_providers()
+        )
         high_risk_files = sum(
             1 for record in uploaded_files if str((record.review_result_json or {}).get("risk_level", "low")).lower() == "high"
         )

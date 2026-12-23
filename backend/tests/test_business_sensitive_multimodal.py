@@ -3,8 +3,12 @@ import io
 import json
 from types import SimpleNamespace
 from unittest.mock import Mock
+from urllib.error import HTTPError
+
+import pytest
 
 from app.services.file_review_scanner import FileReviewScanner
+from app.services.file_vision_review import NoRedirect
 from app.services.console_service import ConsoleService
 from app.services.guardrails.business_sensitive_scanner import (
     BusinessSensitiveCategory,
@@ -20,6 +24,14 @@ def model_envelope(result):
     }).encode())
 
 
+def mock_scan_opener(monkeypatch, urlopen):
+    def build_opener(*handlers):
+        assert any(isinstance(handler, NoRedirect) for handler in handlers)
+        return SimpleNamespace(open=urlopen)
+
+    monkeypatch.setattr("app.services.guardrails.business_sensitive_scanner.request.build_opener", build_opener)
+
+
 def test_openrouter_image_request_uses_multimodal_payload_and_headers(monkeypatch):
     captured = {}
 
@@ -31,7 +43,7 @@ def test_openrouter_image_request_uses_multimodal_payload_and_headers(monkeypatc
             "summary": "未检测到商务敏感内容。", "confidence": 0.1,
         })
 
-    monkeypatch.setattr("app.services.guardrails.business_sensitive_scanner.request.urlopen", urlopen)
+    mock_scan_opener(monkeypatch, urlopen)
     client = OpenAICompatibleBusinessSensitiveClient(
         api_key="secret", base_url="https://openrouter.ai/api/v1", timeout_seconds=12,
         model="qwen/qwen3.8-flash", provider_label="OpenRouter",
@@ -59,7 +71,7 @@ def test_openrouter_pdf_request_uses_file_content_part(monkeypatch):
             "summary": "未检测到商务敏感内容。", "confidence": 0.1,
         })
 
-    monkeypatch.setattr("app.services.guardrails.business_sensitive_scanner.request.urlopen", urlopen)
+    mock_scan_opener(monkeypatch, urlopen)
     client = OpenAICompatibleBusinessSensitiveClient(
         api_key="secret", base_url="https://openrouter.ai/api/v1", timeout_seconds=12,
         model="qwen/qwen3.8-flash", provider_label="OpenRouter",
@@ -69,6 +81,24 @@ def test_openrouter_pdf_request_uses_file_content_part(monkeypatch):
     assert file_part["type"] == "file"
     assert file_part["file"]["filename"] == "file.pdf"
     assert file_part["file"]["file_data"].startswith("data:application/pdf;base64,")
+
+
+@pytest.mark.parametrize("file_request", [True, False])
+def test_external_scan_errors_do_not_log_or_return_sensitive_data(monkeypatch, caplog, file_request):
+    def reject(req, timeout):
+        raise HTTPError(req.full_url, 403, "sensitive-key", {}, io.BytesIO(b"sensitive-input"))
+
+    mock_scan_opener(monkeypatch, reject)
+    client = OpenAICompatibleBusinessSensitiveClient(
+        api_key="sensitive-key", base_url="https://example.invalid/v1", timeout_seconds=5,
+        model="test-model", provider_label="Test provider",
+    )
+    with pytest.raises(ValueError, match="HTTP 403") as exc:
+        if file_request:
+            client.generate_file("review", filename="a.pdf", mime_type="application/pdf", content=b"sensitive-input")
+        else:
+            client.generate("sensitive-input")
+    assert "sensitive-" not in str(exc.value) + caplog.text
 
 
 def test_medium_multimodal_result_requires_confirmation():

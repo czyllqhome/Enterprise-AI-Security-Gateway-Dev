@@ -1,12 +1,15 @@
 import { useEffect, useMemo, useState } from "react";
 import { RefreshCw, Search } from "lucide-react";
+import { Link, useInRouterContext, useSearchParams } from "react-router-dom";
 import { apiFetch } from "../../api/client";
 import type { LogEntry } from "../../api/types";
 import { formatDateTime } from "../../utils/format";
 import { UserManagementLogs } from "./UserManagementLogs";
+import { AttachmentLogs } from "./AttachmentLogs";
 import { PageTitle } from "../../components/PageTitle";
 import { useDemoAdmin } from "../../state/AuthContext";
 import { piiPlatforms } from "./rulePlatforms";
+import { detectionLabel } from "./ruleCoverage";
 
 function loginMethodLabel(authSource: LogEntry["auth_source"]) {
   if (authSource === "local") return "账密登录";
@@ -14,9 +17,36 @@ function loginMethodLabel(authSource: LogEntry["auth_source"]) {
   return "登录方式未知";
 }
 
+type LogTab = "prompt" | "attachments" | "users";
+
 export function LogsPage() {
+  const [tab, setTab] = useState<LogTab>("prompt");
+  return useInRouterContext() ? <RoutedLogs /> : <LogList tab={tab} setTab={setTab} />;
+}
+
+function RoutedLogs() {
+  const [params, setParams] = useSearchParams();
+  const selection = params.get("tab");
+  const tab = selection === "users" || selection === "attachments" ? selection : "prompt";
+  const sessionId = tab === "prompt" ? params.get("session_id") : null;
+  const uploader = tab === "attachments" ? params.get("uploader")?.trim() : undefined;
+  if (sessionId !== null && (!/^[1-9]\d*$/.test(sessionId) || !Number.isSafeInteger(Number(sessionId)))) {
+    return <>
+      <PageTitle title="审计日志"><Link className="secondary-btn" to="/admin/logs">返回全部日志</Link></PageTitle>
+      <p role="alert" className="error-text">会话编号无效，请检查日志链接。</p>
+    </>;
+  }
+  return <LogList key={sessionId} sessionId={sessionId} tab={tab} uploader={uploader}
+    setTab={(next) => { if (next !== tab) setParams(next === "prompt" ? {} : { tab: next }); }} />;
+}
+
+function LogList({ sessionId, tab, setTab, uploader }: {
+  sessionId?: string | null;
+  uploader?: string;
+  tab: LogTab;
+  setTab: (next: LogTab) => void;
+}) {
   const demo = useDemoAdmin();
-  const [tab, setTab] = useState<"prompt" | "users">("prompt");
   const [logs, setLogs] = useState<LogEntry[]>([]);
   const [keywordFilter, setKeywordFilter] = useState("");
   const [decisionFilter, setDecisionFilter] = useState<"" | LogEntry["decision"]>("");
@@ -29,8 +59,10 @@ export function LogsPage() {
     let active = true;
     setLoading(true);
     setError("");
-    const query = decisionFilter ? `?decision=${decisionFilter}` : "";
-    apiFetch<LogEntry[]>(`/api/logs${query}`).then((items) => {
+    const query = new URLSearchParams();
+    if (sessionId) query.set("session_id", sessionId);
+    if (decisionFilter) query.set("decision", decisionFilter);
+    apiFetch<LogEntry[]>(query.size ? `/api/logs?${query}` : "/api/logs").then((items) => {
       if (active) {
         setLogs(items);
       }
@@ -40,7 +72,7 @@ export function LogsPage() {
     return () => {
       active = false;
     };
-  }, [decisionFilter, tab, refresh, demo]);
+  }, [sessionId, decisionFilter, tab, refresh, demo]);
 
   const visibleLogs = useMemo(() => {
     const keyword = keywordFilter.trim().toLowerCase();
@@ -48,11 +80,14 @@ export function LogsPage() {
       return logs;
     }
     return logs.filter((log) => (
+      (log.session_id != null && keyword === "#" + log.session_id) ||
       log.username.toLowerCase().includes(keyword) ||
       (log.display_name || "").toLowerCase().includes(keyword) ||
       loginMethodLabel(log.auth_source).toLowerCase().includes(keyword) ||
       log.sanitized_content.toLowerCase().includes(keyword) ||
-      (log.detected_entity_types || []).join(" ").toLowerCase().includes(keyword)
+      (log.detected_entity_types || []).some((type) => (
+        type.toLowerCase().includes(keyword) || detectionLabel(type).toLowerCase().includes(keyword)
+      ))
     ));
   }, [logs, keywordFilter]);
 
@@ -64,19 +99,23 @@ export function LogsPage() {
 
   return (
     <>
-      <PageTitle title="审计日志" subtitle="查看对话安全检查结果与用户管理操作记录" />
+      <PageTitle title="审计日志" subtitle={sessionId && tab === "prompt"
+        ? `会话 #${sessionId}` : "查看对话、附件审核与用户管理记录"}>
+        {sessionId && <Link className="secondary-btn" to="/admin/logs">返回全部日志</Link>}
+      </PageTitle>
       <div className="log-tabs" role="group" aria-label="日志类别">
         <button aria-pressed={tab === "prompt"} onClick={() => setTab("prompt")}>Prompt 日志</button>
+        <button aria-pressed={tab === "attachments"} onClick={() => setTab("attachments")}>附件审核日志</button>
         <button aria-pressed={tab === "users"} onClick={() => setTab("users")}>用户管理日志</button>
       </div>
-      {tab === "users" ? <UserManagementLogs /> : <section className="panel admin-data-panel" aria-label="Prompt 日志">
+      {tab === "attachments" ? <AttachmentLogs key={uploader} initialSearch={uploader} /> : tab === "users" ? <UserManagementLogs /> : <section className="panel admin-data-panel" aria-label="Prompt 日志">
         <div className="log-toolbar">
           <label className="audit-search">
             <Search size={16} aria-hidden="true" />
             <input
               type="search"
               aria-label="搜索 Prompt 日志"
-              placeholder="按用户、脱敏内容或实体类型过滤"
+              placeholder="按用户、脱敏内容、命中类型或 #会话编号过滤"
               value={keywordFilter}
               onChange={(event) => setKeywordFilter(event.target.value)}
             />
@@ -107,13 +146,17 @@ export function LogsPage() {
                   </td>
                   <td><div className="prompt-content">{log.sanitized_content}</div></td>
                   <td><span className={`audit-result ${log.decision}`}>{decisionLabels[log.decision]}</span></td>
-                  <td>
-                    {(log.detected_entity_types || []).join("、") || "—"}
+                  <td title={log.detected_entity_types?.join("、") || undefined}>
+                    {(log.detected_entity_types || []).map(detectionLabel).join("、") || "—"}
                     {log.pii_engine && <small>{demo
                       ? (log.pii_engine === "presidio" || log.pii_engine === "privacy_filter" ? piiPlatforms[log.pii_engine] : "PII")
                       : log.pii_engine}</small>}
                   </td>
-                  <td>{formatDateTime(log.created_at)}</td>
+                  <td>{formatDateTime(log.created_at)}
+                    {log.session_id != null && !sessionId && <small>
+                      <a href={"/admin/logs?session_id=" + log.session_id}>会话 #{log.session_id}</a>
+                    </small>}
+                  </td>
                 </tr>
               ))}</tbody>
             </table>

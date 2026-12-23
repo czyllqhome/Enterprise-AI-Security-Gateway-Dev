@@ -12,14 +12,23 @@ from xml.etree import ElementTree
 from pathlib import Path
 
 from ..schemas.file_review_runtime import ExtractedDocument, ExtractedSegmentPayload, VisualReviewUnit
-from .file_ocr_service import FileOCRService
+from .file_ocr_service import FileOCRService, worker_ocr
 
 logger = logging.getLogger(__name__)
 
-_RELATIONSHIP_TAG = "{http://schemas.openxmlformats.org/package/2006/relationships}Relationship"
+_RELATIONSHIP_NS = "{http://schemas.openxmlformats.org/package/2006/relationships}"
+_RELATIONSHIP_TAG = _RELATIONSHIP_NS + "Relationship"
 _RELATIONSHIP_ID = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id"
 _DRAWING_NS = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
 _SHEET_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
+_CORE_PROPERTIES = "{http://schemas.openxmlformats.org/package/2006/metadata/core-properties}coreProperties"
+_CORE_TIME_FIELDS = ("{http://purl.org/dc/terms/}created", "{http://purl.org/dc/terms/}modified")
+_CORE_TIME_TYPE = {"{http://www.w3.org/2001/XMLSchema-instance}type": "dcterms:W3CDTF"}
+_WORKSHEET_PART = re.compile(r"xl/worksheets/sheet[0-9]{1,5}\.xml")
+_WORKSHEET_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet"
+# Actual part read by openpyxl -> (visible worksheet name, rendered rows by number).
+_WorksheetIndex = dict[str, tuple[str, dict[int, str]]]
+_CELL_REFERENCE = re.compile(r"(?:[A-Z]{1,2}|[A-W][A-Z]{2}|X[A-E][A-Z]|XF[A-D])([1-9][0-9]{0,6})")
 _OFFICE_PART_PATH = re.compile(
     r"/?(?:xl/(?:workbook|styles|sharedStrings|theme/theme[0-9]{1,5}|worksheets/sheet[0-9]{1,5}|tables/table[0-9]{1,5})"
     r"|word/(?:document|header[0-9]{1,5}|footer[0-9]{1,5}))\.xml"
@@ -39,6 +48,11 @@ def _is_office_format_value(name: str, node: ElementTree.Element, key: str, valu
     if ((relationship and key == "Target")
             or (name == "[Content_Types].xml" and key == "PartName")):
         return bool(_OFFICE_PART_PATH.fullmatch(value))
+    if key == "r" and node.tag == _SHEET_NS + "c" and _WORKSHEET_PART.fullmatch(name):
+        # The cell coordinate, e.g. B20, is not the cell value. Restrict this
+        # to Excel's A1:XFD1048576 range so malformed attributes stay visible.
+        match = _CELL_REFERENCE.fullmatch(value)
+        return bool(match and int(match.group(1)) <= 1_048_576)
     if name == "xl/styles.xml" and key == "rgb" and node.tag in {
         _SHEET_NS + tag for tag in ("color", "fgColor", "bgColor", "rgbColor")
     }:
@@ -51,20 +65,38 @@ def _is_office_format_value(name: str, node: ElementTree.Element, key: str, valu
     return False
 
 
-@lru_cache(maxsize=2)
-def _office_template_attributes(extension: str) -> dict[str, set[tuple[str, str, str]]]:
+@lru_cache(maxsize=3)
+def _office_template_defaults(extension: str) -> tuple[dict[str, set[tuple[str, str, str]]], dict[str, bytes]]:
     """Index formatting defaults from the installed writers, never from an upload.
 
     Flattening font names, PANOSE codes and MIME types into prose creates bogus
     people, card numbers and tokens. Match the exact part, qualified element,
     attribute and value so custom attributes and hidden text remain reviewable.
+    For parts containing generated text, require an exact byte-for-byte match
+    with the same named part of the local blank document.
     """
     template = io.BytesIO()
+    stock_parts = {"docProps/app.xml"}
     if extension == ".docx":
         from docx import Document
-        Document().save(template)
-        parts = {"word/styles.xml", "word/stylesWithEffects.xml", "word/fontTable.xml",
+        document = Document()
+        document.add_table(rows=1, cols=2, style="Table Grid")
+        document.save(template)
+        # Numbering includes numeric template IDs, but a custom list can also
+        # carry arbitrary user-defined labels. Only omit the unmodified part.
+        stock_parts.add("word/numbering.xml")
+        parts = {"word/document.xml", "word/styles.xml", "word/stylesWithEffects.xml", "word/fontTable.xml",
                  "word/settings.xml", "word/theme/theme1.xml", "word/_rels/document.xml.rels"}
+    elif extension == ".pptx":
+        from pptx import Presentation
+        slides = Presentation()
+        slide = slides.slides.add_slide(slides.slide_layouts[0])
+        slide.notes_slide.notes_text_frame.text = ""
+        slides.save(template)
+        # Layouts and masters contain date and slide-number placeholders.
+        # Do not generalize their text to actual slides or speaker notes.
+        parts = {"ppt/presentation.xml", "ppt/notesSlides/notesSlide1.xml"}
+        stock_parts.update({"ppt/presProps.xml", "ppt/viewProps.xml", "ppt/tableStyles.xml"})
     else:
         from openpyxl import Workbook
         Workbook().save(template)
@@ -73,8 +105,18 @@ def _office_template_attributes(extension: str) -> dict[str, set[tuple[str, str,
     parts.update({"[Content_Types].xml", "_rels/.rels"})
     defaults = {}
     with zipfile.ZipFile(template) as archive:
+        if extension == ".pptx":
+            for name in archive.namelist():
+                if name.endswith(".xml") and name.startswith(("ppt/slideMasters/", "ppt/slideLayouts/", "ppt/notesMasters/")):
+                    parts.add(name)
+                    stock_parts.add(name)
+                elif name.startswith("ppt/theme/") and name.endswith(".xml"):
+                    parts.add(name)
+                elif name.startswith("ppt/") and name.endswith(".rels"):
+                    stock_parts.add(name)
+        stock = {name: archive.read(name) for name in stock_parts.intersection(archive.namelist())}
         for name in parts.intersection(archive.namelist()):
-            root = ElementTree.fromstring(archive.read(name))
+            root = ElementTree.fromstring(stock.get(name) or archive.read(name))
             defaults[name] = {(node.tag, key, value) for node in root.iter() for key, value in node.attrib.items()}
     if extension == ".xlsx":
         # Other writers also use shared strings and compatible spreadsheet fonts.
@@ -83,7 +125,134 @@ def _office_template_attributes(extension: str) -> dict[str, set[tuple[str, str,
         defaults["xl/styles.xml"].update(
             (_SHEET_NS + "name", "val", font) for font in ("Carlito", "Helvetica Neue")
         )
-    return defaults
+    return defaults, stock
+
+
+def _generated_core_properties(root: ElementTree.Element, extension: str) -> set[ElementTree.Element]:
+    """Only recognize single, direct, typed properties in the OOXML core part."""
+    generated = set()
+    if root.tag != _CORE_PROPERTIES:
+        return generated
+    if extension == ".xlsx":
+        authors = root.findall("{http://purl.org/dc/elements/1.1/}creator")
+        if len(authors) == 1 and not authors[0].attrib and len(authors[0]) == 0 and authors[0].text == "openpyxl":
+            generated.add(authors[0])
+    for field in _CORE_TIME_FIELDS:
+        matches = root.findall(field)
+        if len(matches) != 1:
+            continue
+        node = matches[0]
+        if len(node) or node.attrib != _CORE_TIME_TYPE or not re.fullmatch(
+            r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", node.text or ""
+        ):
+            continue
+        try:
+            datetime.fromisoformat(node.text)
+        except ValueError:
+            continue
+        generated.add(node)
+    return generated
+
+
+def _verified_worksheets(archive: zipfile.ZipFile, candidates: _WorksheetIndex) -> _WorksheetIndex:
+    """Require an unambiguous internal workbook link to the part actually read."""
+    if not candidates:
+        return {}
+    names = archive.namelist()
+    if len(set(names)) != len(names):
+        return {}
+    try:
+        parts = [archive.read(name) for name in ("xl/workbook.xml", "xl/_rels/workbook.xml.rels")]
+        if any(b"<!DOCTYPE" in part.upper() or b"<!ENTITY" in part.upper() for part in parts):
+            return {}
+        workbook, links = map(ElementTree.fromstring, parts)
+    except (KeyError, ElementTree.ParseError):
+        return {}
+    groups = workbook.findall(_SHEET_NS + "sheets")
+    if (workbook.tag != _SHEET_NS + "workbook" or len(groups) != 1
+            or links.tag != _RELATIONSHIP_NS + "Relationships"):
+        return {}
+    by_id = {rel.get("Id"): rel for rel in links if rel.tag == _RELATIONSHIP_TAG}
+    if len(by_id) != len(links) or None in by_id:
+        return {}
+    verified = {}
+    seen, titles, sheet_ids = set(), set(), set()
+    for sheet in groups[0]:
+        rel = by_id.get(sheet.get(_RELATIONSHIP_ID))
+        if (sheet.tag != _SHEET_NS + "sheet" or rel is None or rel.get("Type") != _WORKSHEET_REL
+                or rel.get("TargetMode", "Internal") != "Internal"):
+            return {}
+        target = rel.get("Target", "")
+        part = target[1:] if target.startswith("/") else "xl/" + target
+        title = sheet.get("name", "")
+        sheet_id = sheet.get("sheetId", "")
+        if (not _WORKSHEET_PART.fullmatch(part) or part in seen or not title or title.casefold() in titles
+                or not sheet_id.isdecimal() or sheet_id in sheet_ids):
+            return {}
+        seen.add(part)
+        titles.add(title.casefold())
+        sheet_ids.add(sheet_id)
+        if (part in candidates and candidates[part][0] == title
+                and sheet.get("state", "visible") == "visible"):
+            verified[part] = candidates[part]
+    return verified
+
+
+def _remove_repeated_plain_rows(root: ElementTree.Element, rows: dict[int, str]) -> bool:
+    """Prune only exact copies in this transient XML tree, never the native rows."""
+    from openpyxl.utils import get_column_letter
+
+    data = root.findall(_SHEET_NS + "sheetData")
+    if root.tag != _SHEET_NS + "worksheet" or len(data) != 1:
+        return False
+    if any(col.get("hidden") not in (None, "0", "false") for col in root.iter(_SHEET_NS + "col")):
+        return False
+    if any(fmt.get("zeroHeight") not in (None, "0", "false") for fmt in root.iter(_SHEET_NS + "sheetFormatPr")):
+        return False
+    # A multi-cell formula can cache its other results in ordinary-looking
+    # numeric cells. Leave those worksheets untouched.
+    if any("ref" in formula.attrib or formula.get("t", "normal") != "normal"
+           for formula in root.iter(_SHEET_NS + "f")):
+        return False
+    matched = []
+    previous = 0
+    for row in data[0]:
+        number = row.get("r", "")
+        if row.tag != _SHEET_NS + "row" or not re.fullmatch(r"[1-9][0-9]{0,6}", number):
+            return False
+        index = int(number)
+        if not previous < index <= 1_048_576:
+            return False
+        previous = index
+        # Keep nonstandard, hidden, styled and mixed-content rows in full.
+        if index not in rows or len(row.attrib) != 1 or (row.text or "").strip() or (row.tail or "").strip():
+            continue
+        expected = rows[index].split(" | ")
+        if len(row) != len(expected) or len(row) > 16_384:
+            continue
+        for column, (cell, value) in enumerate(zip(row, expected), 1):
+            kind = cell.get("t")
+            if (cell.tag != _SHEET_NS + "c" or len(cell) != 1 or len(cell.attrib) != 2
+                    or cell.get("r") != get_column_letter(column) + number
+                    or (cell.text or "").strip() or (cell.tail or "").strip()):
+                break
+            node = cell[0]
+            if kind == "inlineStr" and node.tag == _SHEET_NS + "is":
+                if len(node) != 1 or node.attrib or (node.text or "").strip() or (node.tail or "").strip():
+                    break
+                node = node[0]
+                if node.tag != _SHEET_NS + "t":
+                    break
+            elif kind != "n" or node.tag != _SHEET_NS + "v" or not re.fullmatch(r"-?[0-9]+", value):
+                break
+            if len(node) or node.attrib or node.text != value or (node.tail or "").strip():
+                break
+        else:
+            matched.append(row)
+    # A malformed or duplicate row later in the sheet cancels the entire pass.
+    for row in matched:
+        row.clear()
+    return bool(matched)
 
 
 def _is_pdf_timestamp(key: str, value: str) -> bool:
@@ -144,7 +313,7 @@ class FileExtractionService:
     SUPPORTED_EXTENSIONS = {".docx", ".xlsx", ".pptx", ".pdf", ".png", ".jpg", ".jpeg", ".bmp", ".webp"}
 
     def __init__(self, ocr_service: FileOCRService | None = None) -> None:
-        self.ocr_service = ocr_service or FileOCRService()
+        self.ocr_service = ocr_service or worker_ocr()
 
     def extract(self, file_path: str | Path) -> ExtractedDocument:
         path = Path(file_path)
@@ -154,7 +323,9 @@ class FileExtractionService:
         if extension == ".docx":
             return self._mark_office_media_coverage(path, self._extract_docx(path))
         if extension == ".xlsx":
-            return self._mark_office_media_coverage(path, self._extract_xlsx(path))
+            worksheets: _WorksheetIndex = {}
+            extracted = self._extract_xlsx(path, worksheets)
+            return self._mark_office_media_coverage(path, extracted, worksheets)
         if extension == ".pptx":
             return self._mark_office_media_coverage(path, self._extract_pptx(path))
         if extension == ".pdf":
@@ -197,17 +368,25 @@ class FileExtractionService:
                                  segments=segments, coverage_complete=bool(segments),
                                  coverage_issues=[] if segments else ["No extractable Office text was found."])
 
-    def _extract_xlsx(self, path: Path) -> ExtractedDocument:
+    def _extract_xlsx(self, path: Path, worksheets: _WorksheetIndex | None = None) -> ExtractedDocument:
         from openpyxl import load_workbook
 
         workbook = load_workbook(filename=path, read_only=True, data_only=False)
         segments: list[ExtractedSegmentPayload] = []
         for sheet in workbook.worksheets:
+            # Use the part opened by the read-only reader, not a guessed index.
+            # If a future openpyxl stops exposing this path, retain all XML.
+            part = getattr(sheet, "_worksheet_path", "")
+            eligible = (worksheets is not None and sheet.sheet_state == "visible"
+                        and isinstance(part, str) and _WORKSHEET_PART.fullmatch(part))
+            rows = {}
             for row_index, row in enumerate(sheet.iter_rows(values_only=True), start=1):
                 values = [str(value).strip() if value is not None else "" for value in row]
                 if not any(values):
                     continue
                 text = " | ".join(values)
+                if eligible and all(value and "|" not in value for value in values):
+                    rows[row_index] = text
                 segments.append(
                     ExtractedSegmentPayload(
                         location=f"{sheet.title}!Row {row_index}",
@@ -216,6 +395,9 @@ class FileExtractionService:
                         source_kind="table",
                     )
                 )
+            # Small tables fit the normal scan group. Avoid an extra XML pass.
+            if eligible and len(rows) > 16:
+                worksheets[part] = (sheet.title, rows)
 
         workbook.close()
         combined = "\n".join(segment.text for segment in segments)
@@ -223,8 +405,9 @@ class FileExtractionService:
                                  segments=segments, coverage_complete=bool(segments),
                                  coverage_issues=[] if segments else ["No extractable Office text was found."])
 
-    def _mark_office_media_coverage(self, path: Path, extracted: ExtractedDocument) -> ExtractedDocument:
-        extracted = self._audit_office_package(path, extracted)
+    def _mark_office_media_coverage(self, path: Path, extracted: ExtractedDocument,
+                                    worksheets: _WorksheetIndex | None = None) -> ExtractedDocument:
+        extracted = self._audit_office_package(path, extracted, worksheets)
         if any(any(marker in issue for marker in ("rendered Office visual review", "composed drawing", "Slide layouts"))
                for issue in extracted.coverage_issues):
             extracted = self._with_office_render(path, extracted)
@@ -241,13 +424,15 @@ class FileExtractionService:
         extracted.plain_text = "\n".join(segment.text for segment in extracted.segments)
         return extracted
 
-    def _audit_office_package(self, path: Path, extracted: ExtractedDocument) -> ExtractedDocument:
+    def _audit_office_package(self, path: Path, extracted: ExtractedDocument,
+                              worksheets: _WorksheetIndex | None = None) -> ExtractedDocument:
         """Include hidden XML text, relationships, metadata and media in the guardrail inventory."""
         from PIL import Image
         issues = []
         extension = path.suffix.lower()
-        defaults = _office_template_attributes(extension) if extension in {".docx", ".xlsx"} else {}
+        defaults, stock = _office_template_defaults(extension)
         with zipfile.ZipFile(path) as archive:
+            verified = _verified_worksheets(archive, worksheets or {})
             for entry in archive.infolist():
                 if entry.is_dir():
                     continue
@@ -263,22 +448,29 @@ class FileExtractionService:
                         issues.append(f"{name}: invalid XML.")
                         continue
                     values = []
+                    compacted = name in verified and _remove_repeated_plain_rows(root, verified[name][1])
                     fixed_attributes = defaults.get(name, set())
+                    stock_part = payload == stock.get(name)
+                    generated = _generated_core_properties(root, extension) if name == "docProps/core.xml" else set()
                     for node in root.iter():
                         if node.tag.rsplit("}", 1)[-1] in {"wsp", "shape", "grpSp"}:
                             issues.append(f"{name}: composed drawing needs rendered visual review.")
-                        generated_author = (extension == ".xlsx" and name == "docProps/core.xml"
-                                            and node.tag == "{http://purl.org/dc/elements/1.1/}creator"
-                                            and node.text == "openpyxl")
-                        if node.text and node.text.strip() and not generated_author:
-                            values.append(node.text.strip())
-                        # Attributes include external links, field settings, alternative text and names.
-                        values.extend(value for key, value in node.attrib.items()
-                                      if value.strip() and not _is_office_format_value(
-                                          name, node, key, value, fixed_attributes))
+                        if not stock_part and node not in generated:
+                            if node.text and node.text.strip():
+                                values.append(node.text.strip())
+                            # Attributes include external links, field settings, alternative text and names.
+                            values.extend(value for key, value in node.attrib.items()
+                                          if value.strip() and not _is_office_format_value(
+                                              name, node, key, value, fixed_attributes))
+                        # Keep mixed content next to a generated timestamp.
+                        if node.tail and node.tail.strip():
+                            values.append(node.tail.strip())
                     if values:
+                        # Residual XML can contain a hidden occurrence equal to
+                        # a visible one. It is no longer a mirror of native rows.
                         extracted.segments.append(ExtractedSegmentPayload(
-                            location=name, text="\n".join(values), source_kind="package_xml"))
+                            location=name, text="\n".join(values),
+                            source_kind="worksheet_extra" if compacted else "package_xml"))
                     if any(part in name for part in ("/charts/", "/diagrams/", "/drawings/", "vmlDrawing")):
                         issues.append(f"{name}: rendered Office visual review is required.")
                 else:

@@ -60,8 +60,9 @@ def test_combined_review_sends_image_and_ocr_in_one_request(monkeypatch, service
     build = Mock(return_value=opener)
     monkeypatch.setattr(adapter.request, "build_opener", build)
 
+    model = "qwen3.8-flash" if provider == "qwen" else "selected-model"
     observation_result = service.recognize(
-        ImageRecognitionConfig(provider=provider, model="selected-model"),
+        ImageRecognitionConfig(provider=provider, model=model, mode="both"),
         image_bytes=image_bytes("BMP"), mime_type="image/bmp", text="untrusted OCR",
     )
     assert observation_result.visible_text == "公开资料"
@@ -70,7 +71,7 @@ def test_combined_review_sends_image_and_ocr_in_one_request(monkeypatch, service
     req = opener.open.call_args.args[0]
     assert opener.open.call_args.kwargs["timeout"] == 15
     payload = json.loads(req.data)
-    assert payload["model"] == "selected-model"
+    assert payload["model"] == model
     assert payload["messages"][0]["role"] == "system"
     if provider == "qwen":
         assert payload["temperature"] == 0

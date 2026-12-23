@@ -1,3 +1,5 @@
+import io
+import json
 from unittest.mock import Mock
 
 import pytest
@@ -7,6 +9,8 @@ from app.models import ChatLog, ScanEvent, UploadedFile, User
 from app.schemas.image_recognition import IMAGE_PROVIDERS, ImageRecognitionConfig
 from app.schemas.providers import ProviderCredentialUpsertRequest
 from app.services import console_service
+from app.services.file_review_scanner import FileReviewScanner
+from app.services.guardrails import business_sensitive_scanner
 from app.services.guardrails.business_sensitive_scanner import BusinessSensitiveScanner
 from app.services.provider_credential_service import ProviderCredentialService
 from app.services.system_setting_service import INPUT_SCANNER_IDS, SystemSettingService
@@ -17,6 +21,7 @@ from test_file_review_permissions import auth_headers, client, db_session
 MODEL = "private-model-123"
 SCANNERS = "/api/console/scanners"
 IMAGE = SCANNERS + "/image-recognition"
+BUSINESS = SCANNERS + "/business-sensitive"
 
 
 @pytest.fixture(autouse=True)
@@ -54,7 +59,8 @@ def test_demo_sees_platforms_without_model_choices_or_diagnostics(client, db_ses
 
     rules = demo_get(client, SCANNERS)
     assert all(not rule["detail"] for rule in rules["scanners"])
-    assert rules["pii_config"] == {"engine": "presidio", "available": True, "threshold": 0.5, "models": {}}
+    assert rules["pii_config"] is None
+    assert next(rule for rule in rules["scanners"] if rule["id"] == "pii")["name"] == "PII"
     business = rules["business_sensitive_config"]
     assert business["provider"] == "openrouter" and business["configured"]
     assert not business["model"] and not business["detail"]
@@ -80,7 +86,7 @@ def test_demo_keeps_usage_and_audit_contents_without_model_diagnostics(client, d
     event = ScanEvent(
         username="user", status="blocked", provider="bedrock", model=MODEL,
         original_input="private prompt", sanitized_input="redacted prompt", blocked_reason=f"{MODEL} failed",
-        pii_metadata_json={"actual_engine": "presidio", "models": {"en": MODEL}},
+        pii_metadata_json={"actual_engine": "presidio", "engine": "presidio", "threshold": 0.5, "models": {"en": MODEL}},
         scanner_timings_json={"qwen3guard": {"total_ms": 123.0, "status": "ok"}},
     )
     db_session.add(event)
@@ -126,12 +132,100 @@ def test_demo_can_edit_rules_without_exposing_models_in_write_responses(client, 
     rules = client.put(SCANNERS, headers=demo, json={"enabled_scanners": ["pii"], "strict_mode": False})
     assert rules.status_code == 200 and MODEL not in rules.text
     assert settings.get_enabled_scanners() == ["pii"] and not settings.get_scanner_strict_mode()
-    pii = client.put(SCANNERS + "/pii", headers=demo, json={"engine": "privacy_filter", "threshold": 0.6})
-    assert pii.status_code == 200 and MODEL not in pii.text
-    assert pii.json()["pii_config"] == {
-        "engine": "privacy_filter", "threshold": 0.6, "models": {}, "available": True,
-    }
+    assert rules.json()["pii_config"] is None
+
+
+def test_only_full_admin_can_change_the_pii_engine(client, db_session):
+    settings = SystemSettingService(db_session)
+    original = settings.get_pii_config()
+    payload = {"engine": "privacy_filter", "threshold": 0.6}
+    pii = client.put(SCANNERS + "/pii", headers=auth_headers("admin_demo"), json=payload)
+    assert pii.status_code == 403
+    assert settings.get_pii_config() == original
+    console_service.get_guardrail_service().warmup_pii.assert_not_called()
+    saved = client.put(SCANNERS + "/pii", headers=auth_headers("admin"), json=payload)
+    assert saved.status_code == 200 and saved.json()["pii_config"]["threshold"] == 0.6
     assert settings.get_pii_config().engine == "privacy_filter"
+
+
+def test_enterprise_model_credentials_are_only_used_by_the_business_scanner(client, db_session, monkeypatch):
+    monkeypatch.setattr(get_settings(), "api_key_encryption_secret", "test-scanner-secret")
+    monkeypatch.setattr(get_settings(), "business_sensitive_enabled", True)
+    admin = auth_headers("admin")
+    demo = auth_headers("admin_demo")
+    url = "https://scanner.example/v1"
+    key = "private-test-credential"
+    payload = {"provider": "enterprise", "base_url": url + "/", "model": MODEL, "api_key": key}
+    for role in ("admin_demo", "user"):
+        assert client.put(BUSINESS, headers=auth_headers(role), json=payload).status_code == 403
+    assert client.put(BUSINESS, headers=demo, json={"provider": "ollama", "api_key": key}).status_code == 403
+    response = client.put(BUSINESS, headers=admin, json=payload)
+    assert response.status_code == 200 and key not in response.text
+    business = response.json()["business_sensitive_config"]
+    assert business["provider"] == "enterprise" and business["model"] == MODEL
+    assert business["enterprise"] == {"base_url": url, "has_api_key": True, "key_encryption_enabled": True}
+    assert key not in client.get(SCANNERS, headers=admin).text
+    hidden = demo_get(client, SCANNERS)["business_sensitive_config"]
+    assert hidden["enterprise"] is None and url not in str(hidden)
+    assert "enterprise" not in [option["provider"] for option in hidden["options"]]
+    assert url not in str(ProviderCredentialService(db_session).list_providers())
+    settings = SystemSettingService(db_session)
+    record = settings._get(settings.ENTERPRISE_BUSINESS_KEY)
+    assert key not in record.value and "gateway:v1:" in record.value
+    assert settings.get_business_sensitive_config() == {"provider": "enterprise", "model": MODEL, "base_url": url}
+
+    opener = Mock()
+    verdict = {"contains_business_sensitive": False, "risk_level": "low", "categories": [],
+               "summary": "公开信息", "confidence": 0.1}
+    opener.open.return_value = io.BytesIO(json.dumps({"choices": [
+        {"message": {"content": json.dumps(verdict)}},
+    ]}).encode())
+    monkeypatch.setattr(business_sensitive_scanner.request, "build_opener", lambda *args: opener)
+    scanner = BusinessSensitiveScanner()
+    runtime = scanner.resolve_runtime_config(db_session)
+    assert scanner.is_runtime_available(db_session) and key not in repr(runtime)
+    assert scanner.scan_or_raise("测试文字", runtime=runtime).summary == "公开信息"
+    request = opener.open.call_args.args[0]
+    assert request.full_url == url + "/chat/completions"
+    assert request.headers["Authorization"] == "Bearer " + key
+    body = json.loads(request.data)
+    assert body["model"] == MODEL and "测试文字" in body["messages"][1]["content"]
+    assert body["response_format"] == {"type": "json_object"} and "reasoning" not in body
+    reviewer = FileReviewScanner(db_session)
+    assert reviewer.runtime == runtime and not reviewer.supports_direct_file_review("image/png")
+
+
+def test_enterprise_model_retains_key_only_for_same_destination(client, db_session):
+    admin = auth_headers("admin")
+    payload = {"provider": "enterprise", "model": MODEL, "base_url": "https://scanner.example/v1"}
+
+    def save(**changes):
+        return client.put(BUSINESS, json={**payload, **changes}, headers=admin)
+
+    assert save().status_code == 400
+    assert save(api_key="key-1").status_code == 200
+    switched = client.put(BUSINESS, json={"provider": "ollama"}, headers=admin)
+    assert switched.status_code == 200
+    saved = switched.json()["business_sensitive_config"]
+    assert saved["enterprise"]["has_api_key"]
+    assert next(o["model"] for o in saved["options"] if o["provider"] == "enterprise") == MODEL
+    for change in (
+        {"base_url": "https://other.example/v1"}, {"base_url": "http://remote.example", "api_key": "key-2"},
+        {"base_url": "https://example.org/v1?key=unsafe", "api_key": "key-2"},
+        {"base_url": "https://example.org/v1/chat/completions", "api_key": "key-2"},
+        {"model": " "}, {"api_key": "key\nbad"}, {"provider": "qwen", "api_key": "key-2"},
+    ):
+        rejected = save(**change)
+        assert rejected.status_code == 400 and "key-2" not in rejected.text
+    settings = SystemSettingService(db_session)
+    assert settings.get_business_sensitive_config()["provider"] == "ollama"
+    assert save(model="another", api_key="").status_code == 200
+    scanner = BusinessSensitiveScanner()
+    runtime = scanner.resolve_runtime_config(db_session)
+    assert runtime.model == "another" and runtime.api_key == "key-1"
+    assert save(base_url="http://127.0.0.1:8080/v1", api_key="key-2").status_code == 200
+    updated = scanner.resolve_runtime_config(db_session)
+    assert updated.api_key == "key-2" and updated.base_url == "http://127.0.0.1:8080/v1"
 
 
 @pytest.mark.parametrize(("provider", "expected"), [
@@ -152,6 +246,8 @@ def test_demo_platform_only_writes_apply_runtime_default_and_reject_specific_mod
         assert admin_response.status_code == 200 and MODEL in admin_response.text
         saved = client.put(path, json=payload, headers=demo)
         assert saved.status_code == 200 and expected not in saved.text and MODEL not in saved.text
+        if path == SCANNERS + "/business-sensitive":
+            assert saved.json()["pii_config"] is None
         assert client.put(path, json={**payload, "model": MODEL}, headers=demo).status_code == 403
         assert client.put(path, json=payload, headers=auth_headers("user")).status_code == 403
     runtime = BusinessSensitiveScanner().resolve_runtime_config(db_session)

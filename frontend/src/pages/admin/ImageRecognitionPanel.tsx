@@ -63,6 +63,8 @@ export function ImageRecognitionPanel() {
 
   const models = settings?.providers?.find((item) => item.provider === draft?.provider)?.models ?? [];
   const showCustomModel = customModel || !models.includes(draft?.model ?? "");
+  const imageSupport = !demo && draft ? settings?.image_input_support?.[draft.provider]?.[draft.model.trim()] : undefined;
+  const incompatible = draft?.mode !== "ocr" && imageSupport === false;
 
   return <section className="panel scanner-runtime-panel" aria-labelledby="image-recognition-heading">
     <div className="settings-heading">
@@ -91,7 +93,7 @@ export function ImageRecognitionPanel() {
         </label>
         {!demo && <>
           <label>图像审核模型
-            <select value={showCustomModel ? "" : draft.model} disabled={saving} onChange={(event) => {
+            <select value={showCustomModel ? "" : draft.model} disabled={saving} aria-describedby="image-input-hint" onChange={(event) => {
               const model = event.target.value;
               setCustomModel(!model);
               edit({ model });
@@ -107,9 +109,16 @@ export function ImageRecognitionPanel() {
         </>}
       </div>
       {demo && <p>自动使用平台默认模型。</p>}
-      <p>{draft.mode === "ocr"
-        ? "启用分类过滤时，仅将 OCR 提取的文字交给分类模型。各类别均关闭时，跳过分类推理。"
-        : "远程模型读取图片前，网关会先在本地执行隐私预检。"}</p>
+      <p id="image-input-hint" aria-live="polite" className={incompatible ? "rule-warning" : undefined}>
+        {draft.mode === "ocr" ? "启用分类过滤时，仅将 OCR 提取的文字交给分类模型，不发送图片。各类别均关闭时，跳过分类推理。"
+          : incompatible ? "该模型仅支持文本，请切换为「仅 OCR 文字识别」或选择支持图片输入的模型。"
+          : <>
+            {imageSupport === true && <span className="audit-result allowed">支持图片输入</span>}
+            {draft.provider !== "ollama" && "通过本地隐私预检后，"}
+            {draft.mode === "both" ? "模型会收到图片和提取到的 OCR 文字。" : "模型只接收图片，不附带 OCR 文字。"}
+            {!demo && imageSupport === undefined && "请确认所选模型支持图片输入。"}
+          </>}
+      </p>
       <fieldset className="image-filter-controls" disabled={saving}>
         <legend>各类别过滤强度</legend>
         {imageFilterCategories.map((category) => <label key={category}>
@@ -122,7 +131,7 @@ export function ImageRecognitionPanel() {
       </fieldset>
       <p>个人身份信息与源代码仍按各自的审核策略处理。</p>
       <div className="settings-actions image-filter-actions">
-        <button className="primary-btn" type="button" onClick={() => update("save")} disabled={saving || (!demo && !draft.model.trim())}>
+        <button className="primary-btn" type="button" onClick={() => update("save")} disabled={saving || incompatible || (!demo && !draft.model.trim())}>
           {pending === "save" ? "正在保存…" : "保存图像识别配置"}
         </button>
         {settings.configured && <button className="secondary-btn" type="button" disabled={saving} onClick={() => update("restore")}>

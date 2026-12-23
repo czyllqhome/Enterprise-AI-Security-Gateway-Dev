@@ -83,3 +83,16 @@ def test_orphaned_logs_remain_visible_with_unknown_source_and_pagination(db):
     assert entry["display_name"] is None
     assert entry["auth_source"] is None
     assert len(service.list_logs()) == 3
+
+
+def test_session_filter_precedes_pagination_and_combines_with_decision(db):
+    first = add_log(db, "admin", "blocked")
+    first.session_id = 11
+    add_log(db, "admin").session_id = 11
+    add_log(db, "admin", "blocked").session_id = 12
+    db.commit()
+
+    service = LogService(db)
+    assert service.list_logs(session_id=11, decision="blocked", limit=1) == [first]
+    assert len(service.list_logs(session_id=11)) == 2
+    assert service.list_logs(session_id=13) == []

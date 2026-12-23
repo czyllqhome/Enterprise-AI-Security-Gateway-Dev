@@ -9,14 +9,19 @@ from datetime import datetime, timezone
 from ..core.config import get_settings
 from ..schemas.file_review import FileReviewHit, FileReviewResult
 from ..schemas.file_review_runtime import ExtractedDocument
+from ..schemas.rule_policy import RulePolicy
+from .system_setting_service import SystemSettingService
 from .guardrails.business_sensitive_scanner import (
-    BUSINESS_CATEGORY_DESCRIPTIONS,
     BUSINESS_EVIDENCE_RULES,
     BUSINESS_SENSITIVE_CATEGORIES,
     BusinessSensitiveResult,
     BusinessSensitiveRuntimeConfig,
     BusinessSensitiveScanner,
     BusinessVerdict as FileReviewChunkResult,
+    business_descriptions,
+    filter_business_categories,
+    negotiation_control,
+    refine_business_evidence,
 )
 
 logger = logging.getLogger(__name__)
@@ -58,10 +63,26 @@ _PROCUREMENT_PRICE = re.compile(
 )
 
 
-def annotate_procurement_price(review: FileReviewResult, document: ExtractedDocument) -> FileReviewResult:
-    """Keep the verdict. Require the same price in a plan excerpt and the local document."""
-    if (not review.contains_business_sensitive or "commercial_plan" not in review.categories
-            or "pricing" in review.categories or len(review.hits) >= 30):
+def annotate_procurement_price(review: FileReviewResult, document: ExtractedDocument,
+                               disabled: tuple[str, ...] = ()) -> FileReviewResult:
+    """Keep the verdict. Corroborate model-quoted procurement evidence within a local segment."""
+    if (not review.contains_business_sensitive or len(review.hits) >= 30
+            or {"pricing", "commercial_plan"}.intersection(disabled)):
+        return review
+    if "pricing" in review.categories and "commercial_plan" not in review.categories:
+        prices = [hit.matched_text for hit in review.hits if hit.category == "pricing"]
+        for segment in document.segments:
+            if segment.location == "Original filename":
+                continue
+            if mandate := negotiation_control(segment.text, prices):
+                plan = FileReviewHit(
+                    category="commercial_plan", risk_level=review.risk_level, location=segment.location,
+                    matched_text=mandate, reason="内部议价权限与审批限制。",
+                )
+                return review.model_copy(update={
+                    "categories": sorted([*review.categories, "commercial_plan"]), "hits": [*review.hits, plan],
+                })
+    if "commercial_plan" not in review.categories or "pricing" in review.categories:
         return review
     quotes = {
         "".join(match.group().split())
@@ -86,11 +107,19 @@ def annotate_procurement_price(review: FileReviewResult, document: ExtractedDocu
 
 
 class FileReviewScanner:
-    def __init__(self, db=None) -> None:
+    disabled_business_categories: tuple[str, ...] = ()
+
+    def __init__(self, db=None, *, rule_policy: RulePolicy | None = None) -> None:
         settings = get_settings()
         self.enabled = settings.file_review_enabled and settings.business_sensitive_enabled
+        policy = rule_policy or (SystemSettingService(db).get_rule_policy() if db is not None else RulePolicy())
+        self.disabled_business_categories = policy.disabled_business_categories
+        if not policy.business_model_required:
+            self.model = ""
+            return
         self.business_scanner = BusinessSensitiveScanner()
         self.runtime: BusinessSensitiveRuntimeConfig = self.business_scanner.resolve_runtime_config(db)
+        self.runtime.disabled_categories = self.disabled_business_categories
         self.provider = self.runtime.provider
         self.model = self.runtime.model
         self.client = self.business_scanner._get_client(self.runtime)
@@ -100,11 +129,17 @@ class FileReviewScanner:
         self.chunk_overlap_chars = min(max(settings.file_review_chunk_overlap_chars, 0), self.chunk_char_limit - 1)
 
     def supports_direct_file_review(self, mime_type: str) -> bool:
-        return self.runtime.provider == "openrouter" and (
+        return not self.local_only and self.runtime.provider == "openrouter" and (
             mime_type == "application/pdf" or mime_type.startswith("image/")
         )
 
+    @property
+    def local_only(self) -> bool:
+        return len(self.disabled_business_categories) == len(BUSINESS_SENSITIVE_CATEGORIES)
+
     def review_file(self, *, filename: str, mime_type: str, content: bytes) -> FileReviewResult:
+        if self.local_only:
+            return FileReviewResult(summary="请先执行本地附件审核。")
         try:
             result = self.business_scanner.scan_file_or_raise(
                 filename=filename, mime_type=mime_type, content=content, runtime=self.runtime,
@@ -116,6 +151,7 @@ class FileReviewScanner:
                 summary="Multimodal business-sensitive review failed.", model=self.model,
                 evaluated_at=datetime.now(timezone.utc),
             )
+        result = filter_business_categories(result, self.disabled_business_categories)
         return self._business_result_to_file_result(result, location=filename)
 
     def _business_result_to_file_result(self, result: BusinessSensitiveResult, *, location: str) -> FileReviewResult:
@@ -145,6 +181,12 @@ class FileReviewScanner:
                 evaluated_at=datetime.now(timezone.utc),
             )
 
+        if self.local_only:
+            # Only reached after the original-file privacy/safety and keyword preflight.
+            return FileReviewResult(
+                review_decision="allow", summary="内置商务类型均已关闭，仅执行本地检查。",
+                evaluated_at=datetime.now(timezone.utc),
+            )
         hits: list[FileReviewHit] = []
         max_confidence = 0.0
         contains = False
@@ -188,6 +230,11 @@ class FileReviewScanner:
             if chunk_result is None:
                 failed_locations.append(segment["location"])
                 continue
+            chunk_result = filter_business_categories(chunk_result, self.disabled_business_categories)
+            # Keep unverified hits for the completeness checks below. Refinement
+            # must not hide an invalid quote or turn a failed chunk into a pass.
+            if all(self._text_contains_evidence(segment["text"], hit.matched_text) for hit in chunk_result.categories):
+                chunk_result = refine_business_evidence(chunk_result, segment["text"], self.disabled_business_categories)
             reviewed_chunks += 1
             if chunk_result.summary and chunk_result.summary != "No business-sensitive content detected.":
                 summaries.append(f"{segment['location']}: {chunk_result.summary}")
@@ -324,7 +371,7 @@ class FileReviewScanner:
         return None
 
     def _build_prompt(self, location: str, text: str) -> str:
-        allowed_categories = "\n".join(BUSINESS_CATEGORY_DESCRIPTIONS)
+        allowed_categories = business_descriptions(self.disabled_business_categories)
         return (
             "You are an enterprise document business-sensitive information reviewer.\n"
             "Review only the actual document segment below and output only one valid JSON object.\n"
@@ -343,8 +390,8 @@ class FileReviewScanner:
             "If you cannot quote exact evidence, do not add that category.\n"
             "Use insurance_* categories only when the segment explicitly contains insurance terms such as "
             "\u4fdd\u9669, \u4fdd\u5355, \u6295\u4fdd, \u88ab\u4fdd\u9669\u4eba, \u4fdd\u8d39, \u7406\u8d54, \u627f\u4fdd, \u6838\u4fdd, policy, insured, premium, claim, underwriting, or coverage.\n"
-            "For ordinary procurement, sales, purchase, service, NDA, or supply contracts, use general categories "
-            "such as contract_terms, pricing, product_spec, commercial_plan, or customer_data.\n"
+            "For ordinary procurement, sales, purchase, service, NDA, or supply contracts, use only the "
+            "allowed general categories above. Do not classify any unlisted type.\n"
             "The reason must describe the concrete evidence type found in this segment, not a generic industry template.\n"
             f"Segment location: {location}\n"
             "Document segment:\n"

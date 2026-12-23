@@ -1,18 +1,21 @@
-import { PiiFileNotice, attachmentPiiPassed } from "../components/PiiFileNotice";
-import { ImageReviewDetails } from "../components/ImageReviewDetails";
+import { AttachmentReviewDialog, attachmentState, formatBytes } from "../components/AttachmentReviewDialog";
+import {
+  AttachmentCompatibility, capabilityHint, reviewExtensions, sendIssue, targetCapabilities, uploadingType,
+} from "../components/AttachmentCompatibility";
+import { PersonalRulesDialog } from "../components/PersonalRulesDialog";
 import { ChangeEvent, DragEvent, FormEvent, KeyboardEvent, useEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowUp, CheckCircle2, ChevronDown, FileText, LayoutDashboard, Layers, ListChecks, LoaderCircle,
-  MessageSquare, Paperclip, Plus, ShieldAlert, ShieldCheck, Trash2, X,
+  ArrowUp, CheckCircle2, ChevronDown, ChevronRight, FileText, LayoutDashboard, Layers, ListChecks, LoaderCircle,
+  MessageSquare, Paperclip, Plus, ShieldAlert, ShieldCheck, SlidersHorizontal, Trash2, X,
 } from "lucide-react";
 import { Link } from "react-router-dom";
 import { GatewayMark } from "../components/Brand";
 import { ActionDialog } from "../components/ActionDialog";
 import { Workspace } from "../components/Workspace";
 import { ChatMessage } from "../components/ChatMessage";
-import { SendReview, riskLabel } from "../components/SendReview";
+import { SendReview } from "../components/SendReview";
 import { apiFetch, apiStream } from "../api/client";
-import type { BusinessSensitiveFinding, ChatPreview, ChatSession, ChatSessionDetail, Message, Provider, UploadedFile } from "../api/types";
+import type { AttachmentContext, BusinessSensitiveFinding, ChatPreview, ChatSession, ChatSessionDetail, Message, Provider, UploadedFile } from "../api/types";
 import { useAuth } from "../state/AuthContext";
 import { messageText } from "../utils/format";
 import { canViewAdmin } from "../utils/roles";
@@ -33,6 +36,7 @@ type AssistantReply = {
   session_title: string;
   user_message: Message;
   assistant_message: Message;
+  attachment_context?: AttachmentContext;
 };
 
 type PendingUserMessage = {
@@ -44,7 +48,9 @@ type PendingUserMessage = {
 type ChatDraft = {
   message?: string;
   attachment?: UploadedFile | null;
+  staleReview?: boolean;
   uploadingName?: string;
+  uploadingSize?: number;
   uploadError?: string;
 };
 
@@ -57,19 +63,6 @@ function sessionGroup(value: string) {
   if (date >= start) return "昨天";
   start.setDate(start.getDate() - 6);
   return date >= start ? "近七天" : "更早";
-}
-
-function formatBytes(bytes: number) {
-  if (!Number.isFinite(bytes) || bytes <= 0) {
-    return "0 B";
-  }
-  const units = ["B", "KB", "MB", "GB"];
-  const index = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
-  return `${(bytes / 1024 ** index).toFixed(index === 0 ? 0 : 1)} ${units[index]}`;
-}
-
-function isHighRiskAttachment(file: UploadedFile | null) {
-  return file?.review_result?.contains_business_sensitive && file.review_result.risk_level === "high";
 }
 
 const demoSamples: DemoSample[] = [
@@ -128,6 +121,7 @@ export function ChatPage() {
   const { user } = useAuth();
   const demo = user?.role === "admin_demo";
   const [showReviewInfo, setShowReviewInfo] = useState(false);
+  const [personalRulesOpen, setPersonalRulesOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const messageInputRef = useRef<HTMLTextAreaElement | null>(null);
   const messagePaneRef = useRef<HTMLDivElement | null>(null);
@@ -142,20 +136,27 @@ export function ChatPage() {
   // Only keep drafts in memory. Async callbacks close over the originating key.
   const [drafts, setDrafts] = useState<Record<number, ChatDraft>>({});
   const draftKey = selected?.id ?? 0;
-  const { message = "", attachment = null, uploadingName, uploadError } = drafts[draftKey] ?? {};
+  const { message = "", attachment = null, uploadingName, uploadingSize, uploadError, staleReview } = drafts[draftKey] ?? {};
   const uploadingAttachment = Boolean(uploadingName);
   const attachmentName = uploadingName || attachment?.original_filename || "";
   const [status, setStatus] = useState("");
   const [preview, setPreview] = useState<ChatPreview | null>(null);
   const [attachmentNoticeOpen, setAttachmentNoticeOpen] = useState(false);
-  const [piiNoticeOpen, setPiiNoticeOpen] = useState(false);
   const [acknowledgedAttachmentReview, setAcknowledgedAttachmentReview] = useState<string | null>(null);
+  const fileState = attachment ? staleReview ? "incomplete" : attachmentState(attachment) : "pending";
+  const acknowledged = fileState === "review" && acknowledgedAttachmentReview === attachment?.review_fingerprint;
   const [loading, setLoading] = useState(false);
   const [streamingReply, setStreamingReply] = useState("");
   const [pendingUserMessage, setPendingUserMessage] = useState<PendingUserMessage | null>(null);
 
   const orderedSessions = useMemo(() => [...sessions].sort((a, b) => Date.parse(b.updated_at) - Date.parse(a.updated_at)), [sessions]);
   const currentProvider = useMemo(() => providers.find((item) => item.provider === provider), [providers, provider]);
+  const capabilities = targetCapabilities(currentProvider, model, selected);
+  const beforeUpload = capabilityHint(capabilities, demo);
+  const candidate = attachment ?? (uploadingName ? { content_type: uploadingType(uploadingName), size_bytes: uploadingSize ?? 0 } : null);
+  const context = selected?.attachment_context;
+  const issue = sendIssue(capabilities, context, candidate, demo);
+  const incompatible = !!issue;
 
   useEffect(() => {
     void runSessionAction(bootstrap);
@@ -184,10 +185,23 @@ export function ChatPage() {
 
   function resetReview() {
     setPreview(null);
-    setPiiNoticeOpen(false);
     setAttachmentNoticeOpen(false);
     setAcknowledgedAttachmentReview(null);
     setShowReviewInfo(false);
+  }
+
+  function personalRulesSaved() {
+    setPersonalRulesOpen(false);
+    resetReview();
+    // A single user's rule change also invalidates files in their other unsent drafts.
+    setDrafts(current => {
+      const next = { ...current };
+      for (const [id, draft] of Object.entries(current)) {
+        if (draft.attachment || draft.uploadingName) next[Number(id)] = { ...draft, staleReview: true };
+      }
+      return next;
+    });
+    setStatus(attachment ? "" : "个人规则已保存。");
   }
 
   async function runSessionAction(action: () => Promise<unknown>) {
@@ -204,53 +218,47 @@ export function ChatPage() {
   }
 
   useEffect(() => {
-    if (!attachment || !["queued", "processing"].includes(attachment.status)) return;
+    if (!attachment || staleReview || !["queued", "processing"].includes(attachment.status)) return;
     let cancelled = false;
-    let inFlight = false;
     const fileId = attachment.id;
-    const timer = window.setInterval(async () => {
-      if (inFlight) return;
-      inFlight = true;
+    // Check quick scans promptly, then back off while OCR or model checks are running.
+    let delay = 350;
+    let timer = window.setTimeout(poll, delay);
+    async function poll() {
       try {
-        const progress = await apiFetch<{ status: string; phase: string }>(`/api/file-review/files/${fileId}/status`);
+        const progress = await apiFetch<{ status: string; phase: string }>(`/api/file-review/files/${fileId}/progress`);
         if (cancelled) return;
-        if (progress.status === "processing") {
+        if (progress.status === "queued" || progress.status === "processing") {
           setStatus(progress.phase === "queued" ? "附件等待后台审核。" : "附件正在解析或审核。");
         } else {
-          const latest = await apiFetch<UploadedFile>(`/api/file-review/files/${fileId}`);
+          const latest = await apiFetch<UploadedFile>(`/api/file-review/files/${fileId}?compact=true`);
           if (cancelled) return;
           updateDraft({ attachment: latest });
-          setStatus(latest.status === "failed" ? latest.error_message || "附件审核失败。"
-            : latest.review_result?.review_decision === "allow" ? "附件安全审核通过。"
-            : latest.review_result?.review_decision === "needs_confirmation" ? "附件包含中风险商务敏感内容，请查看审核详情。"
-            : latest.review_result?.review_decision === "block" ? "附件被安全策略阻断。"
-            : "附件审核未完成，可查看详情或重试。");
+          setStatus("");
+          if (attachmentState(latest) !== "pending") return;
         }
       } catch {
-        // The interval remains active after transient failures.
-      } finally {
-        inFlight = false;
+        if (cancelled) return;
+        setStatus("暂时无法获取审核进度，正在重试。");
       }
-    }, 2000);
-    return () => { cancelled = true; window.clearInterval(timer); };
-  }, [draftKey, attachment?.id, attachment?.status]);
+      delay = Math.min(delay + (delay < 1800 ? 300 : 800), 4000);
+      timer = window.setTimeout(poll, delay);
+    }
+    return () => { cancelled = true; window.clearTimeout(timer); };
+  }, [draftKey, attachment?.id, attachment?.status, staleReview]);
 
   useEffect(() => {
-    if (attachment?.status === "completed" && attachment.review_result?.pii_result?.status === "blocked") {
-      setPiiNoticeOpen(true);
-      setAttachmentNoticeOpen(false);
-      setAcknowledgedAttachmentReview(null);
-    } else if (attachment?.status === "completed" && attachment.review_result?.contains_business_sensitive) {
-      setAttachmentNoticeOpen(true);
-    }
-  }, [draftKey, attachment?.id, attachment?.review_fingerprint, attachment?.status]);
+    setAttachmentNoticeOpen(!staleReview && (fileState === "blocked" || fileState === "incomplete" || (fileState === "review" && !acknowledged)));
+  }, [draftKey, attachment?.id, attachment?.review_fingerprint, fileState, acknowledged, staleReview, incompatible]);
 
   async function retryAttachmentReview() {
     if (!attachment) return;
+    setAttachmentNoticeOpen(false);
     setLoading(true);
     try {
-      const latest = await apiFetch<UploadedFile>(`/api/file-review/files/${attachment.id}/retry`, { method: "POST" });
-      updateDraft({ attachment: latest });
+      const latest = await apiFetch<UploadedFile>(`/api/file-review/files/${attachment.id}/retry?compact=true`, { method: "POST" });
+      setAcknowledgedAttachmentReview(null);
+      updateDraft({ attachment: latest, staleReview: false });
       setStatus("附件已加入审核队列。");
     } catch (error) {
       setStatus(error instanceof Error ? error.message : "无法重试审核。");
@@ -310,6 +318,17 @@ export function ChatPage() {
     return created;
   }
 
+  async function continueInNewSession() {
+    const created = await createSession();
+    if (!draftKey) return;
+    setDrafts(current => {
+      if (!current[draftKey]) return current;
+      const next = { ...current, [created.id]: current[draftKey] };
+      delete next[draftKey];
+      return next;
+    });
+  }
+
   async function deleteSession() {
     if (!selected) return;
     await apiFetch<void>(`/api/sessions/${selected.id}`, { method: "DELETE" });
@@ -321,6 +340,7 @@ export function ChatPage() {
 
   async function syncSessionSettings(nextProvider = provider, nextModel = model) {
     if (!selected) {
+      setAcknowledgedAttachmentReview(null);
       setProvider(nextProvider);
       setModel(nextModel);
       return;
@@ -329,6 +349,7 @@ export function ChatPage() {
       method: "PATCH",
       body: JSON.stringify({ provider: nextProvider, model: demo ? "" : nextModel }),
     });
+    setAcknowledgedAttachmentReview(null);
     setSelected({ ...selected, ...updated });
     setSessions(items => items.map(item => item.id === updated.id ? updated : item));
     setProvider(updated.provider);
@@ -373,11 +394,13 @@ export function ChatPage() {
       }
       if (result.status === "needs_confirmation") {
         setPendingUserMessage(null);
-        const attachmentOnly = result.business_sensitive_findings?.length > 0
-          && result.business_sensitive_findings.every((finding) => finding.source === "attachment")
+        const attachmentOnly = acknowledged && result.attachment_file_id === attachment?.id
+          && result.business_sensitive_findings?.length > 0
+          && result.business_sensitive_findings.every((finding) => finding.source === "attachment"
+            && finding.file_id === attachment.id && finding.result.risk_level !== "high")
           && !result.has_sensitive_data
           && !result.business_sensitive_result.contains_business_sensitive;
-        if (attachmentOnly && acknowledgedAttachmentReview === attachment?.review_fingerprint) {
+        if (attachmentOnly) {
           await confirmSend(result, sessionId);
           return;
         }
@@ -443,6 +466,7 @@ export function ChatPage() {
               return {
                 ...current,
                 title: event.response.session_title,
+                attachment_context: event.response.attachment_context ?? current.attachment_context,
                 updated_at: event.response.assistant_message.created_at,
                 messages: [...current.messages, ...completedMessages],
               };
@@ -573,12 +597,12 @@ export function ChatPage() {
 
   async function uploadAttachment(file: File) {
     if (locked || uploadingAttachment) return;
-    if (!/\.(docx|xlsx|pptx|pdf|png|jpe?g|bmp|webp)$/i.test(file.name)) {
+    if (!reviewExtensions.some(extension => file.name.toLowerCase().endsWith(extension))) {
       setStatus("不支持此文件格式，请上传 Office、PDF 或 PNG、JPG、JPEG、BMP、WebP 图片。");
       return;
     }
     resetReview();
-    updateDraft({ attachment: null, uploadingName: file.name, uploadError: undefined });
+    updateDraft({ attachment: null, uploadingName: file.name, uploadingSize: file.size, uploadError: undefined, staleReview: false });
     setStatus("");
     const form = new FormData();
     form.append("file", file);
@@ -587,12 +611,12 @@ export function ChatPage() {
       setDrafts(current => {
         const draft = current[draftKey];
         if (!draft?.uploadingName) return current;
-        return { ...current, [draftKey]: { ...draft, uploadingName: undefined, ...result } };
+        return { ...current, [draftKey]: { ...draft, uploadingName: undefined, uploadingSize: undefined, ...result } };
       });
     }
 
     try {
-      const uploaded = await apiFetch<UploadedFile>("/api/file-review/files/upload", {
+      const uploaded = await apiFetch<UploadedFile>("/api/file-review/files/upload?compact=true", {
         method: "POST",
         body: form,
       });
@@ -604,45 +628,16 @@ export function ChatPage() {
 
   function clearAttachment() {
     setStatus("");
-    updateDraft({ attachment: null, uploadingName: undefined, uploadError: undefined });
+    updateDraft({ attachment: null, uploadingName: undefined, uploadError: undefined, staleReview: false });
     resetReview();
   }
 
-  function attachmentStatusText() {
-    if (uploadingAttachment) {
-      return "上传中";
-    }
-    if (!attachment || ["queued", "processing"].includes(attachment.status)) {
-      return "安全审核中";
-    }
-    if (attachment.status === "failed") {
-      return attachment.error_message || "审核失败";
-    }
-    if (!attachment.review_result || attachment.review_result.review_decision === "unknown") {
-      return "审核未完成，暂不可发送，请重新上传或重试审核";
-    }
-    if (attachment.review_result?.pii_result?.status === "blocked") {
-      return "含个人身份信息，请修改后重新上传";
-    }
-    if (attachment.review_result.image_recognition?.findings.some((finding) => finding.blocked)) {
-      return "图像分类过滤已阻断，可查看审核详情";
-    }
-    if (attachment.review_result?.contains_business_sensitive) {
-      return `发现${riskLabel(attachment.review_result.risk_level)}内容`;
-    }
-    return "安全审核完成";
-  }
-
-  const needsReview = attachment?.review_result?.review_decision === "needs_confirmation";
-  const piiBlocked = attachment?.review_result?.pii_result?.status === "blocked";
-  const fileBlocked = piiBlocked || attachment?.review_result?.review_decision === "block" || isHighRiskAttachment(attachment);
-  const filePending = uploadingAttachment || ["queued", "processing"].includes(attachment?.status || "");
-  const reviewComplete = attachment?.status === "completed" && attachmentPiiPassed(attachment)
-    && !fileBlocked && (needsReview || attachment.review_result?.review_decision === "allow");
-  const allowedTypes = selected ? selected.attachment_mime_types : currentProvider?.attachment_mime_types_by_model?.[model];
-  const unsupportedFile = reviewComplete && !allowedTypes?.includes(attachment.content_type);
-  const attachmentReady = !attachment || (reviewComplete && !unsupportedFile
-    && (!needsReview || (!!attachment.review_fingerprint && acknowledgedAttachmentReview === attachment.review_fingerprint)));
+  const filePending = fileState === "pending";
+  const reviewComplete = attachment && (fileState === "review" || fileState === "passed");
+  const fileStatusLabel = uploadingAttachment ? "上传中" : filePending ? "安全审核中"
+    : fileState === "blocked" ? "已拦截" : fileState === "incomplete" ? "审核未完成"
+    : fileState === "review" ? acknowledged ? "已确认风险" : "待确认风险" : "审核通过";
+  const attachmentReady = !issue && (!attachment || (reviewComplete && (fileState === "passed" || acknowledged)));
 
   const previewBusinessFindings: BusinessSensitiveFinding[] = preview?.business_sensitive_findings?.length
     ? preview.business_sensitive_findings
@@ -650,70 +645,41 @@ export function ChatPage() {
       ? [{ source: "prompt", result: preview.business_sensitive_result }]
       : [];
 
-  const attachmentNoticeFindings: BusinessSensitiveFinding[] = attachment?.review_result?.contains_business_sensitive
-    ? [{
-        source: "attachment",
-        file_id: attachment.id,
-        filename: attachment.original_filename,
-        result: {
-          contains_business_sensitive: true,
-          risk_level: attachment.review_result.risk_level,
-          summary: attachment.review_result.summary,
-          confidence: attachment.review_result.confidence,
-          categories: attachment.review_result.hits?.map((hit) => ({
-            name: hit.category, reason: hit.reason, matched_text: hit.matched_text,
-          })),
-        },
-      }]
-    : [];
-
-  const activeBusinessFindings = previewBusinessFindings.length
-    ? previewBusinessFindings
-    : attachmentNoticeOpen ? attachmentNoticeFindings : [];
   const businessNoticeBlocked = preview?.status === "blocked"
-    || (attachmentNoticeOpen && attachment?.review_result?.review_decision === "block")
-    || activeBusinessFindings.some((finding) => finding.result.risk_level === "high");
-
-  const reviewing = Boolean(preview || activeBusinessFindings.length);
+    || previewBusinessFindings.some((finding) => finding.result.risk_level === "high");
+  const reviewing = Boolean(preview);
   const ReviewIcon = businessNoticeBlocked ? ShieldAlert : ShieldCheck;
-  const reviewOpen = !piiNoticeOpen && (reviewing || showReviewInfo);
-  const locked = loading || reviewing || piiNoticeOpen;
+  const reviewOpen = reviewing || showReviewInfo;
+  const locked = loading || reviewing || attachmentNoticeOpen || personalRulesOpen;
+  const compatibility = issue && <AttachmentCompatibility issue={issue} file={candidate} history={context}
+    providers={providers} demo={demo} selectedProvider={provider} selectedModel={model} disabled={locked}
+    onSwitch={(nextProvider, nextModel) => runSessionAction(() => syncSessionSettings(nextProvider, nextModel))}
+    onNew={() => runSessionAction(continueInNewSession)} />;
 
   function closeReview() {
     setPreview(null);
     setShowReviewInfo(false);
-    setAttachmentNoticeOpen(false);
     if (reviewing) setStatus("");
     requestAnimationFrame(() => messageInputRef.current?.focus());
   }
 
   function acceptReview() {
-    if (businessNoticeBlocked || loading) return;
-    if (preview?.status === "needs_confirmation") {
-      confirmSend(preview);
-      return;
+    if (!businessNoticeBlocked && !loading && preview?.status === "needs_confirmation") {
+      void confirmSend(preview);
     }
-    if (attachment?.review_fingerprint) {
-      setAcknowledgedAttachmentReview(attachment.review_fingerprint);
-      setStatus("已确认附件风险。");
-    }
+  }
+
+  function acknowledgeAttachment() {
+    if (fileState !== "review" || !attachment?.review_fingerprint) return;
+    setAcknowledgedAttachmentReview(attachment.review_fingerprint);
     setAttachmentNoticeOpen(false);
-    setShowReviewInfo(false);
+    requestAnimationFrame(() => messageInputRef.current?.focus());
   }
 
-  function attachmentPreviewText() {
-    if (!attachment?.extracted_segments?.length) {
-      return (attachment?.extracted_text || "").trim().slice(0, 900);
-    }
-    return attachment.extracted_segments
-      .slice(0, 3)
-      .map((segment) => `${segment.location}: ${segment.text}`.trim())
-      .join("\n\n")
-      .slice(0, 900);
-  }
-
+  const missingProvider = Boolean(provider && !currentProvider);
+  const missingModel = !demo && Boolean(currentProvider?.models.length && !currentProvider.models.includes(model));
   const canSubmit = Boolean(
-    provider
+    currentProvider && !missingModel
       && (demo || model)
       && !locked
       && !uploadingAttachment
@@ -722,8 +688,10 @@ export function ChatPage() {
   );
 
   const empty = !selected?.messages.length && !pendingUserMessage;
-  const composerStatus = status || uploadError || (uploadingName ? `正在上传附件 ${uploadingName}...` : "");
-  const keyInfo = currentProvider?.requires_api_key === false ? "本地模型"
+  const selectionWarning = missingProvider ? "此会话使用的平台已移除，请重新选择模型平台。"
+    : missingModel ? "原模型已移除，请选择其他模型。" : "";
+  const composerStatus = status || uploadError || selectionWarning || (uploadingName ? `正在上传附件 ${uploadingName}...` : "");
+  const keyInfo = currentProvider?.requires_api_key === false ? "无需 API 密钥"
     : currentProvider?.configured ? currentProvider.masked_api_key || "密钥已配置" : "未配置 API Key";
 
   return (
@@ -751,10 +719,15 @@ export function ChatPage() {
         onDragEnter={handleDragEnter} onDragOver={handleDragOver} onDragLeave={handleDragLeave} onDrop={handleAttachmentDrop}>
         <header className="chat-header">
           <h1 title={selected?.title}>{selected?.title || "安全对话"}</h1>
+          <button type="button" className="admin-link personal-rules-toggle" aria-label="个人规则" title="个人规则"
+            aria-haspopup="dialog" disabled={loading || attachmentNoticeOpen || uploadingAttachment || (!!attachment && filePending)}
+            onClick={() => setPersonalRulesOpen(true)}>
+            <SlidersHorizontal size={16} /><span>个人规则</span>
+          </button>
           <button type="button" className={`review-toggle${reviewOpen ? " active" : ""}`}
             data-blocked={businessNoticeBlocked}
             aria-expanded={reviewOpen} aria-controls={reviewOpen ? "send-review" : undefined}
-            title="发送审阅" aria-label="发送审阅" disabled={loading || piiNoticeOpen}
+            title="发送审阅" aria-label="发送审阅" disabled={loading || attachmentNoticeOpen}
             onClick={() => reviewOpen ? closeReview() : setShowReviewInfo(true)}>
             <ReviewIcon size={17} /><span>发送审阅</span>
           </button>
@@ -790,65 +763,64 @@ export function ChatPage() {
                 {reviewing && <p className="review-pending">
                   <ReviewIcon size={15} />{businessNoticeBlocked ? "内容已阻断，请返回修改" : "请核对发送前检查结果"}
                 </p>}
+                {!attachmentName && compatibility}
                 {attachmentName && (
-                  <section className={`attachment-preview${attachment?.status === "failed" || fileBlocked ? " blocked" : ""}`}>
+                  <section className="attachment-preview" data-state={fileState}
+                    data-incompatible={Boolean(reviewComplete && issue)} aria-label="附件">
                     <div className="attachment-preview-head">
-                      {filePending ? <LoaderCircle className="spin" size={18} /> : fileBlocked ? <ShieldAlert size={18} />
+                      {filePending ? <LoaderCircle className="spin" size={18} />
+                        : fileState === "blocked" || fileState === "incomplete" ? <ShieldAlert size={18} />
                         : attachmentReady ? <CheckCircle2 size={18} /> : <FileText size={18} />}
                       <div>
                         <strong title={attachmentName}>{attachmentName}</strong>
-                        <small>{attachmentStatusText()}{attachment && ` · ${formatBytes(attachment.size_bytes)}`}</small>
+                        <small aria-live="polite">{fileStatusLabel}{attachment && ` · ${formatBytes(attachment.size_bytes)}`}</small>
                       </div>
-                      <button type="button" className="icon-btn" onClick={clearAttachment}
-                        disabled={locked || uploadingAttachment} title="移除附件" aria-label="移除附件"><X size={16} /></button>
+                      {!filePending && (staleReview
+                        ? attachment?.review_result?.pii_result?.status === "blocked"
+                          ? <button type="button" className="attachment-open" disabled={locked} onClick={() => attachmentInputRef.current?.click()}>重新上传</button>
+                          : <button type="button" className="attachment-open" disabled={locked} onClick={retryAttachmentReview}>重新审核</button>
+                        : <button type="button" className="attachment-open" aria-haspopup="dialog"
+                          disabled={locked} onClick={() => setAttachmentNoticeOpen(true)}>审核详情<ChevronRight size={15} /></button>)}
+                      <button type="button" className={reviewComplete && issue ? "attachment-open" : "icon-btn"} onClick={clearAttachment}
+                        disabled={locked || uploadingAttachment} title="移除附件" aria-label="移除附件">
+                        <X size={16} />{reviewComplete && issue && "移除附件"}
+                      </button>
                     </div>
-                    {attachment && !filePending && attachment.review_result?.review_decision !== "allow" && !piiBlocked && (
-                      <button type="button" className="secondary-btn" disabled={locked} onClick={retryAttachmentReview}>重新审核</button>
-                    )}
-                    {piiBlocked && <button type="button" className="secondary-btn" onClick={() => setPiiNoticeOpen(true)}>查看个人身份信息检测结果</button>}
-                    {needsReview && !fileBlocked && !reviewing && acknowledgedAttachmentReview !== attachment?.review_fingerprint &&
-                      <button type="button" className="secondary-btn" onClick={() => setAttachmentNoticeOpen(true)}>查看附件风险</button>}
-                    {attachment?.status === "completed" && <>
-                      {unsupportedFile ? <p role="alert" className="error-text">
-                        {demo ? "当前平台不支持发送此格式的原文件，请切换平台或移除附件。"
-                          : "当前模型不支持发送此格式的原文件，请切换模型或移除附件。"}
-                      </p> : attachmentReady && <p>发送时将包含原文件。</p>}
-                      <details>
-                        <summary>审核详情（仅用于安全与隐私检查）</summary>
-                        <p>{attachment.file_type} · {attachment.uploaded_by} · {fileBlocked ? "安全策略阻断"
-                          : !attachment.review_result || attachment.review_result.review_decision === "unknown"
-                            ? "审核结果待确认" : riskLabel(attachment.review_result.risk_level)}</p>
-                        {attachment.review_result?.summary && <p>{attachment.review_result.summary}</p>}
-                        {attachment.review_result?.image_recognition && <ImageReviewDetails result={attachment.review_result.image_recognition} />}
-                        {attachmentPreviewText() && <pre>{attachmentPreviewText()}</pre>}
-                      </details>
-                    </>}
+                    {staleReview ? <p role="alert">个人规则已更新，请重新审核或重新上传附件。</p>
+                      : filePending ? <p aria-live="polite">
+                        {issue ? "当前无法发送此原件，仍将进行安全审核。" : "原件格式符合要求，正在等待审核结果。"}
+                      </p>
+                      : reviewComplete && issue ? compatibility
+                      : attachment && attachmentReady && <p>发送时将包含原文件。</p>}
                   </section>
                 )}
                 <textarea ref={messageInputRef} value={message} readOnly={locked} rows={2}
                   onChange={handleMessageChange} onKeyDown={handleMessageKeyDown} aria-label="输入消息"
                   placeholder={empty ? "输入消息，或添加文件…" : "继续提问，或添加文件…"} />
                 <div className="composer-actions">
-                  <input type="file" ref={attachmentInputRef} hidden accept=".docx,.xlsx,.pptx,.pdf,.png,.jpg,.jpeg,.bmp,.webp"
+                  <input type="file" ref={attachmentInputRef} hidden accept={reviewExtensions.join(",")}
                     disabled={loading || reviewing || uploadingAttachment} onChange={handleAttachmentChange} />
                   <button type="button" className="icon-btn" onClick={() => attachmentInputRef.current?.click()}
-                    disabled={locked || uploadingAttachment} title="上传附件 · 支持 Office、PDF 和图片" aria-label="上传附件">
+                    disabled={locked || uploadingAttachment} title={"上传附件 · 支持 Office、PDF 和图片 · " + beforeUpload}
+                    aria-label="上传附件" aria-describedby={!attachmentName && !reviewing && currentProvider ? "attachment-support" : undefined}>
                     <Paperclip size={18} />
                   </button>
                   <span className="composer-divider" />
                   <label className="model-picker provider-picker" title={demo ? currentProvider?.display_name : `${currentProvider?.display_name || provider} · ${keyInfo}`}>
                     <Layers size={16} />
                     <select value={provider} aria-label="模型提供商" disabled={locked} onChange={event => handleProviderChange(event.target.value)}>
+                      {missingProvider && <option value={provider} disabled>平台已移除</option>}
                       {providers.map(item => <option key={item.provider} value={item.provider}>{item.display_name}</option>)}
                     </select>
                     <ChevronDown size={13} />
                   </label>
                   {!demo && <label className="model-picker" title={model}>
-                    <select value={model} aria-label="模型" disabled={locked}
+                    <select value={model} aria-label="模型" disabled={locked || missingProvider}
                       onChange={event => {
                         const next = event.target.value;
                         void runSessionAction(() => syncSessionSettings(provider, next));
                       }}>
+                      {missingModel && <option value={model} disabled>模型已移除</option>}
                       {(currentProvider?.models.length ? currentProvider.models : [currentProvider?.default_model || model]).map(item => (
                         <option key={item} value={item}>{item}</option>
                       ))}
@@ -870,13 +842,15 @@ export function ChatPage() {
                   </button>}
                 </div>
               </form>
+              {!attachmentName && !reviewing && currentProvider &&
+                <p className="attachment-support" id="attachment-support">{beforeUpload}</p>}
               <div className="chat-status" role="status">
                 {!reviewing && composerStatus ? composerStatus : !reviewing && currentProvider?.requires_api_key && !currentProvider.configured
                   ? "当前提供商尚未配置 API Key" : "Enter 发送 · Shift + Enter 换行 · 支持拖入 Office、PDF 和图片"}
               </div>
             </footer>
           </div>
-          {reviewOpen && <SendReview preview={preview} findings={activeBusinessFindings} blocked={businessNoticeBlocked}
+          {reviewOpen && <SendReview preview={preview} findings={previewBusinessFindings} blocked={businessNoticeBlocked}
             model={model} provider={currentProvider} busy={loading} status={preview ? status : ""}
             onEdit={closeReview} onConfirm={acceptReview} />}
         </div>
@@ -888,10 +862,15 @@ export function ChatPage() {
           <p>确定删除会话“{selected.title}”及其中的所有消息吗？此操作无法撤销。</p>
         </ActionDialog>}
         {draggingFile && !locked && !uploadingAttachment && <div className="drag-target"><Paperclip />松开上传附件，每次一个文件</div>}
-        {piiNoticeOpen && attachment?.review_result?.pii_result && <PiiFileNotice
-          result={attachment.review_result.pii_result} filename={attachment.original_filename}
-          onClose={() => setPiiNoticeOpen(false)} onRemove={clearAttachment}
-          onUpload={() => { setPiiNoticeOpen(false); attachmentInputRef.current?.click(); }}
+        {personalRulesOpen && <PersonalRulesDialog
+          hasAttachment={Object.values(drafts).some(draft => !!draft.attachment || !!draft.uploadingName)}
+          onClose={() => setPersonalRulesOpen(false)} onSaved={personalRulesSaved}
+        />}
+        {attachmentNoticeOpen && attachment && !filePending && <AttachmentReviewDialog
+          file={attachment} acknowledged={acknowledged} unsupported={incompatible} sendIssue={issue?.reason}
+          onClose={() => setAttachmentNoticeOpen(false)} onRemove={clearAttachment}
+          onUpload={() => { setAttachmentNoticeOpen(false); attachmentInputRef.current?.click(); }}
+          onRetry={retryAttachmentReview} onAcknowledge={acknowledgeAttachment}
         />}
       </section>
     </Workspace>

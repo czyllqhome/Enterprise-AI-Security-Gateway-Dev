@@ -11,6 +11,10 @@ ImageRecognitionMode = Literal["ocr", "multimodal", "both"]
 ImageProvider = Literal["ollama", "openai", "qwen", "openrouter"]
 IMAGE_CATEGORIES = get_args(ImageCategory)
 IMAGE_PROVIDERS = get_args(ImageProvider)
+# Bailian model specifications. Leave unlisted deployments unclassified.
+IMAGE_INPUT_SUPPORT: dict[ImageProvider, dict[str, bool]] = {
+    "qwen": {"qwen3.8-flash": True, "deepseek-v4-flash": False, "deepseek-v4-pro": False},
+}
 ImageThresholds = Annotated[dict[ImageCategory, ImageThreshold], Field(min_length=len(IMAGE_CATEGORIES))]
 ImageConfidences = Annotated[dict[ImageCategory, ImageConfidence], Field(min_length=len(IMAGE_CATEGORIES))]
 ImageModelName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=256)]
@@ -59,6 +63,7 @@ class ImageRecognitionConfigResponse(BaseModel):
     configured: bool
     config: ImageRecognitionConfig | ImageRecognitionPlatformConfig
     providers: list[ImageProviderOption]
+    image_input_support: dict[ImageProvider, dict[str, bool]] = Field(default_factory=dict)
 
 
 class ImageFinding(BaseModel):

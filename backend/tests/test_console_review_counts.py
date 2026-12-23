@@ -57,6 +57,24 @@ def test_automatic_send_is_counted_as_traffic_only(console):
     assert usage.input_tokens > 0 and usage.output_tokens > 0
 
 
+def test_token_totals_count_blocked_inputs_and_only_compare_single_inputs_to_the_limit(console, monkeypatch):
+    monkeypatch.setattr(console, "_count_tokens", lambda text, model: len(text))
+    sent = add_scan(console, decision="allowed")
+    sent.original_input = "raw"
+    sent.sanitized_input = "masked"
+    sent.assistant_raw_output = "a" * 5000
+    blocked = add_scan(console, status="blocked", decision="blocked")
+    blocked.original_input = ""
+    blocked.sanitized_input = "b" * 4096
+    console.db.flush()
+
+    report = console.get_token_usage_monitoring()
+    usage = report.users[0]
+    assert (usage.input_tokens, usage.output_tokens, usage.total_tokens) == (4099, 5000, 9099)
+    assert usage.max_input_tokens == report.token_limit == 4096
+    assert usage.over_limit_events == 1
+
+
 def test_pending_and_confirmed_reviews_include_attachment_only_review(console):
     # Attachment findings can require confirmation even with a clean text scan.
     add_scan(console, decision="review")

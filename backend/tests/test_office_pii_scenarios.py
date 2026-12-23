@@ -8,6 +8,7 @@ from docx import Document
 from openpyxl import Workbook
 from openpyxl.styles import Font
 from PIL import Image
+from pptx import Presentation
 
 from app.schemas.file_review import FileReviewResult
 from app.schemas.file_review_runtime import ExtractedSegmentPayload
@@ -64,6 +65,66 @@ def test_docx_template_is_clean_and_header_contact_stays_blocked(tmp_path, guard
     doc.sections[0].header.paragraphs[0].text = "联系邮箱：faye@example.test"
     doc.save(path)
     assert ("Section 1 Header", "EMAIL_ADDRESS") in review(path, guard, "blocked")
+
+
+def test_word_grid_style_is_not_a_place_but_cells_still_scan(tmp_path, guard):
+    path = tmp_path / "参观须知.docx"
+    doc = Document()
+    doc.add_heading("参观须知", 0)
+    doc.add_paragraph("本次展览的名称是《星舟蓝图》。")
+    table = doc.add_table(rows=2, cols=2, style="Table Grid")
+    table.cell(0, 0).text, table.cell(0, 1).text = "区域", "回执邮箱"
+    table.cell(1, 0).text, table.cell(1, 1).text = "东区", "booth@example.test"
+    doc.save(path)
+    extracted = FileExtractionService().extract(path)
+    body = next(item.text for item in extracted.segments if item.location == "word/document.xml")
+    assert "TableGrid" not in body and "东区" in body and "星舟蓝图" in body
+    hits = review(path, guard, "blocked")
+    assert ("Table 1 Row 2", "EMAIL_ADDRESS") in hits
+    assert all(kind == "EMAIL_ADDRESS" for _, kind in hits)
+
+    table.cell(1, 0).text = "TableGrid"
+    doc.save(path)
+    body = next(item.text for item in FileExtractionService().extract(path).segments
+                if item.location == "word/document.xml")
+    assert body.splitlines().count("TableGrid") == 1
+
+
+def test_excel_cell_coordinates_are_not_treated_as_people_or_places(tmp_path):
+    path = tmp_path / "巡查记录.xlsx"
+    book = Workbook()
+    sheet = book.active
+    sheet["B20"] = "C49"
+    sheet["B25"] = "A54"
+    sheet["C64"] = "lastrow@example.test"
+    sheet.row_dimensions[64].hidden = True
+    book.save(path)
+    doc = FileExtractionService().extract(path)
+    xml = next(item.text.splitlines() for item in doc.segments if item.location == "xl/worksheets/sheet1.xml")
+    assert not {"B20", "B25", "C64"}.intersection(xml)
+    assert {"C49", "A54", "lastrow@example.test"}.issubset(xml)
+
+
+def test_slide_formatting_is_not_a_credential_but_notes_and_author_are_reviewed(tmp_path, guard, monkeypatch):
+    def unavailable(*args):
+        raise RuntimeError("renderer unavailable")
+
+    monkeypatch.setattr("app.services.office_rendering_service.OfficeRenderingService.render_pdf", unavailable)
+    path = tmp_path / "说明会.pptx"
+    slides = Presentation()
+    slides.core_properties.last_modified_by = "author@example.test"
+    slide = slides.slides.add_slide(slides.slide_layouts[0])
+    slide.shapes.title.text = "志愿者说明会"
+    slide.notes_slide.notes_text_frame.text = "回执邮箱：speaker@example.test"
+    slides.save(path)
+    document = FileExtractionService(Mock(image_to_text=Mock(return_value=""))).extract(path)
+    assert not document.coverage_complete
+    assert "author@example.test" in document.plain_text and "speaker@example.test" in document.plain_text
+    result = review_original_document(document, None, guard, ["pii", "custom_regex"], None, pii_config=PiiConfig())
+    assert result.review_decision == "block"
+    assert {(item.location, item.type) for item in result.pii_result.findings} == {
+        ("docProps/core.xml", "EMAIL_ADDRESS"), ("ppt/notesSlides/notesSlide1.xml", "EMAIL_ADDRESS"),
+    }
 
 
 def test_workbook_formatting_is_clean_and_hidden_sheet_stays_blocked(tmp_path, guard):

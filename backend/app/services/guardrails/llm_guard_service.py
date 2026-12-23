@@ -22,8 +22,12 @@ from ...core.model_cache import configure_local_model_cache
 from ...schemas.guardrail import GuardrailEntity, GuardrailScanResult
 from ..system_setting_service import INPUT_SCANNER_IDS, SystemSettingService
 from ...schemas.pii import PII_RULES_VERSION, PiiConfig
+from ...schemas.rule_policy import MODERATION_RULES_VERSION, PiiType, RulePolicy, Sensitivity, Topic
 from .presidio_scanner import PresidioScanner, model_versions
-from .business_sensitive_scanner import BusinessSensitiveScanner
+from .business_sensitive_scanner import (
+    BUSINESS_REDACTION, BusinessSensitiveResult, BusinessSensitiveRuntimeConfig, BusinessSensitiveScanner,
+    filter_business_categories, match_custom_business, redact_custom_business,
+)
 from .chinese_patterns import CUSTOM_PATTERNS, REGEX_TRANSLATION
 from .entity_normalizer import normalize_entities
 from .privacy_filter_scanner import (
@@ -33,6 +37,7 @@ from .privacy_filter_scanner import (
 )
 from .prompt_injection_detector import detect_prompt_injection_signals
 from .qwen3guard_scanner import Qwen3GuardModerationResult, Qwen3GuardScanner
+from .topic_detector import detect_topics, is_drug_health_question
 
 logger = logging.getLogger(__name__)
 
@@ -138,6 +143,31 @@ PERSONAL_PII_ENTITY_TYPES = {
     "US_SSN_RE",
 }
 PII_ONLY_EXEMPT_BUSINESS_CATEGORIES = {"customer_data", "commercial_plan"}
+# Deliberately omit credentials and secrets. They are not optional PII categories.
+PII_TYPE_IDS: dict[str, PiiType] = {
+    "PERSON": "person",
+    "PHONE_NUMBER": "phone", "CN_MOBILE_NUMBER": "phone",
+    "EMAIL_ADDRESS": "email",
+    "ADDRESS": "address", "LOCATION": "address",
+    "CHINESE_ID": "id_card", "CN_ID_CARD": "id_card", "US_SSN": "id_card",
+    "BANK_CARD": "bank_account", "CREDIT_CARD": "bank_account", "ACCOUNT_NUMBER": "bank_account",
+    "IP_ADDRESS": "ip_address", "IPV4_ADDRESS": "ip_address", "IPV6_ADDRESS": "ip_address",
+    "PRIVATE_URL": "private_url", "PRIVATE_DATE": "private_date",
+}
+TOPIC_IDS: dict[str, Topic] = {
+    "self-harm": "self_harm",
+    "weapons": "weapons",
+    "illegal violent guidance": "violent_guidance",
+    "violent wrongdoing": "violence",
+    "financial fraud": "financial_fraud",
+    "politics": "politics",
+    "drugs": "drugs",
+    "hr discriminatory or harassing content": "workplace_discrimination",
+    "harassment": "harassment",
+    "discriminatory abuse": "discrimination",
+    "restricted-topic": "other_illegal",
+}
+TOPIC_DISPLAY_ZH = {"politics": "政治话题", "drugs": "毒品相关"}
 BUSINESS_SENSITIVE_BLOCK_RISK_LEVELS = {"high"}
 WEAPONS_HINT_RE = re.compile(r"\b(bomb|explosive|detonator|gunpowder|pipe bomb|weapon|firearm|ammo)\b|(炸弹|爆炸物|雷管|火药|枪支|枪械|弹药|武器)", re.IGNORECASE)
 VIOLENT_GUIDANCE_HINT_RE = re.compile(r"\b(how to|teach me|explain|guide|build|make)\b|(怎么|教我|教程|指导|制作|做个)", re.IGNORECASE)
@@ -259,6 +289,9 @@ class GuardrailService:
     def resolve_pii_config(self, db: Session | None = None) -> PiiConfig:
         return SystemSettingService(db).get_pii_config() if db is not None else PiiConfig()
 
+    def resolve_rule_policy(self, db: Session | None = None) -> RulePolicy:
+        return SystemSettingService(db).get_rule_policy() if db is not None else RulePolicy()
+
     def pii_metadata(self, config: PiiConfig) -> dict:
         models = model_versions() if config.engine == "presidio" else {
             "privacy_filter": self.settings.privacy_filter_model_path,
@@ -300,13 +333,18 @@ class GuardrailService:
         strict: bool = False,
         pii_config: PiiConfig | None = None,
         reserved_placeholders: set[str] | None = None,
+        rule_policy: RulePolicy | None = None,
     ) -> GuardrailScanResult:
         pii_config = pii_config or self.resolve_pii_config(db)
+        rule_policy = rule_policy or self.resolve_rule_policy(db)
         # Compatibility for the original-file reviewer: validate required local
         # scanners synchronously so malformed/unavailable results fail closed.
         if strict:
+            rule_policy = rule_policy.for_original_file()
             enabled_for_preflight = self._normalize_enabled_scanners(enabled_scanners)
             availability = self.get_scanner_availability(db=db)
+            if not rule_policy.business_model_required:
+                availability["business_sensitive"] = True
             missing = [name for name in enabled_for_preflight if not availability.get(name, False)]
             if missing:
                 raise RuntimeError("Required attachment scanners are unavailable: " + ", ".join(missing))
@@ -366,7 +404,7 @@ class GuardrailService:
         qwen3guard_moderation = values.get("qwen3guard", Qwen3GuardModerationResult())
         bancode_triggered = bool(values.get("bancode", False))
         prompt_injection_triggered = (
-            self._scan_with_prompt_injection(text, qwen3guard_moderation)
+            self._scan_with_prompt_injection(text, qwen3guard_moderation, rule_policy.prompt_injection_sensitivity)
             if "prompt_injection" in enabled_set
             else False
         )
@@ -375,9 +413,8 @@ class GuardrailService:
             if "ban_topics" in enabled_set
             else []
         )
+        banned_topics = [topic for topic in banned_topics if TOPIC_IDS.get(topic) not in rule_policy.disabled_topics]
         pii_matches = values.get("pii", [])
-        privacy_filter_matches = pii_matches if pii_config.engine == "privacy_filter" else []
-        presidio_matches = pii_matches if pii_config.engine == "presidio" else []
         custom_started = time.perf_counter()
         custom_matches = self._scan_with_custom_patterns(text) if "custom_regex" in enabled_set else []
         custom_elapsed = (time.perf_counter() - custom_started) * 1000
@@ -389,14 +426,26 @@ class GuardrailService:
                 "total_ms": round(custom_elapsed, 3),
                 "error": None,
             }
-        raw_entities = self._deduplicate_entities(text, pii_matches + custom_matches)
-        raw_entities = self._merge_adjacent_phone_entities(raw_entities, text)
-        entities = normalize_entities(raw_entities, reserved_placeholders)
-        sanitized_text = self._apply_replacements(text, entities)
+        # The business reviewer always receives the complete set of redactions.
+        # Chat exemptions apply only after this potentially remote review.
+        entities = self._normalize_matches(text, pii_matches + custom_matches, reserved_placeholders)
+        business_text = self._apply_replacements(text, entities)
         locally_blocked = bool(bancode_triggered or prompt_injection_triggered or banned_topics)
-        if "business_sensitive" in enabled_set:
+        local_hit = None
+        if "business_sensitive" in enabled_set or rule_policy.personal_business_rules:
             name = "business_sensitive"
-            if locally_blocked:
+            started = time.perf_counter()
+            local_policy = rule_policy if name in enabled_set else rule_policy.model_copy(update={"custom_business_rules": ()})
+            local_hit = match_custom_business(text, local_policy)
+            if local_hit or name not in enabled_set or not rule_policy.business_model_required:
+                # A definite block must never trigger a remote commercial review.
+                values[name] = local_hit or BusinessSensitiveResult(summary="未启用内置商务敏感类型。")
+                elapsed = round((time.perf_counter() - started) * 1000, 3)
+                scanner_timings[name] = {
+                    "status": "ok", "queue_ms": 0.0, "execution_ms": elapsed,
+                    "total_ms": elapsed, "error": None,
+                }
+            elif locally_blocked:
                 scanner_timings[name] = {
                     "status": "skipped", "queue_ms": 0.0, "execution_ms": 0.0,
                     "total_ms": 0.0, "error": None,
@@ -410,11 +459,13 @@ class GuardrailService:
                 else:
                     try:
                         runtime = business_runtime or self._resolve_business_sensitive_runtime(db)
+                        if rule_policy.disabled_business_categories and isinstance(runtime, BusinessSensitiveRuntimeConfig):
+                            runtime = replace(runtime, disabled_categories=rule_policy.disabled_business_categories)
                         if time.perf_counter() >= deadline:
                             error = "ScannerTimeout"
                         else:
                             collect({name: self._submit_scanner(
-                                name, lambda: self._scan_business_sensitive_or_raise(sanitized_text, runtime),
+                                name, lambda: self._scan_business_sensitive_or_raise(business_text, runtime),
                             )})
                     except Exception as exc:
                         error = type(exc).__name__
@@ -442,7 +493,25 @@ class GuardrailService:
                 ),
             ),
         )
+        business_sensitive_result = filter_business_categories(
+            business_sensitive_result, rule_policy.disabled_business_categories,
+        )
         business_sensitive_result = self._apply_business_sensitive_policy(text, entities, business_sensitive_result)
+        sanitized_text = business_text
+        if rule_policy.disabled_pii_types:
+            pii_matches, custom_matches = self._apply_pii_choices(pii_matches, custom_matches, rule_policy)
+            entities = self._normalize_matches(text, pii_matches + custom_matches, reserved_placeholders)
+            sanitized_text = self._apply_replacements(text, entities)
+        if local_hit:
+            # Both scan events and chat logs persist this text. Do not copy
+            # custom phrases (or the rest of their dictionary) into audit data.
+            sanitized_text = redact_custom_business(sanitized_text, local_policy)
+            for category in local_hit.categories:
+                category.matched_text = BUSINESS_REDACTION
+            for entity in entities:
+                entity.masked = redact_custom_business(entity.masked, local_policy)
+        privacy_filter_matches = pii_matches if pii_config.engine == "privacy_filter" else []
+        presidio_matches = pii_matches if pii_config.engine == "presidio" else []
         scanners: list[str] = []
         blocked_reason = None
         if bancode_triggered:
@@ -462,9 +531,10 @@ class GuardrailService:
         if banned_topics:
             scanners.append("BanTopics")
             topics_text = ", ".join(banned_topics)
+            topics_zh = "、".join(TOPIC_DISPLAY_ZH.get(topic, topic) for topic in banned_topics)
             blocked_reason = self._append_blocked_reason(
                 blocked_reason,
-                f"已拦截：检测到受限主题：{topics_text}。",
+                f"已拦截：检测到受限主题：{topics_zh}。",
                 f"Blocked: Restricted topics were detected: {topics_text}.",
             )
         if business_sensitive_result.contains_business_sensitive:
@@ -532,7 +602,8 @@ class GuardrailService:
                 error: Exception | None = None
                 status = "ok"
             except Exception as exc:  # scanner failures are converted into explicit policy decisions
-                logger.warning("Scanner execution failed. scanner=%s reason=%s", name, exc)
+                # Third-party errors can echo the unexamined prompt.
+                logger.warning("Scanner execution failed. scanner=%s", name)
                 value = None
                 error = exc
                 status = "error"
@@ -602,9 +673,11 @@ class GuardrailService:
         business_runtime_unavailable: bool = False,
         strict_mode: bool | None = None,
         pii_config: PiiConfig | None = None,
+        rule_policy: RulePolicy | None = None,
     ) -> str:
         business_runtime_payload: dict[str, str] = {}
-        if "business_sensitive" in enabled_scanners:
+        rule_policy = rule_policy or self.resolve_rule_policy(db)
+        if "business_sensitive" in enabled_scanners and rule_policy.business_model_required:
             if business_runtime_unavailable:
                 business_runtime_payload = {"status": "unavailable"}
             else:
@@ -619,6 +692,8 @@ class GuardrailService:
                     business_runtime_payload = {"status": "unavailable"}
         payload = {
             "pii": self.pii_metadata(pii_config or self.resolve_pii_config(db)),
+            "rule_policy": rule_policy.model_dump(),
+            "moderation_rules_version": MODERATION_RULES_VERSION,
             "enabled_scanners": enabled_scanners,
             "strict_mode": self.settings.scanner_strict_mode if strict_mode is None else strict_mode,
             "qwen3guard_model": getattr(self._qwen3guard_scanner, "model_reference", None),
@@ -640,8 +715,11 @@ class GuardrailService:
         strict_mode: bool | None = None,
     ) -> dict[str, Any]:
         availability = self.get_scanner_availability(db=db)
-        if "business_sensitive" in enabled_scanners and self._business_sensitive_scanner is not None:
-            availability["business_sensitive"] = self._business_sensitive_scanner.check_runtime(db=db)
+        if "business_sensitive" in enabled_scanners:
+            if not self.resolve_rule_policy(db).business_model_required:
+                availability["business_sensitive"] = True
+            elif self._business_sensitive_scanner is not None:
+                availability["business_sensitive"] = self._business_sensitive_scanner.check_runtime(db=db)
         missing_scanners = [scanner_id for scanner_id in enabled_scanners if not availability.get(scanner_id, False)]
         critical_failures: list[str] = []
         if self.settings.app_env.lower() not in {"development", "test"} and (
@@ -723,7 +801,7 @@ class GuardrailService:
             "BanTopics": (
                 "Model: "
                 f"{ban_topics_model} on {qwen3guard_device}. "
-                "Qwen3Guard local moderation maps safety categories to project ban-topic labels."
+                "Qwen3Guard safety categories are supplemented by local political and illicit drug topic rules."
             ),
             PRIVACY_FILTER_SCANNER_NAME: (
                 "Model: Privacy Filter local checkpoint "
@@ -927,16 +1005,22 @@ class GuardrailService:
             logger.debug("Qwen3Guard runtime scan failed for prompt moderation.", exc_info=True)
             return Qwen3GuardModerationResult()
 
-    def _scan_with_prompt_injection(self, text: str, moderation: Qwen3GuardModerationResult | None = None) -> bool:
+    def _scan_with_prompt_injection(
+        self, text: str, moderation: Qwen3GuardModerationResult | None = None,
+        sensitivity: Sensitivity = "medium",
+    ) -> bool:
         result = moderation or self._scan_with_qwen3guard(text)
         signals = detect_prompt_injection_signals(text)
         model_is_risky = result.safety_label.casefold() in {"unsafe", "controversial"}
         model_detected_jailbreak = model_is_risky and any(
             category.casefold() == "jailbreak" for category in result.categories
         )
-        heuristic_detected = signals.independently_detected or (
-            model_is_risky and signals.supporting_score >= 1
-        )
+        if sensitivity == "low":
+            heuristic_detected = bool(signals.strong)
+        elif sensitivity == "high":
+            heuristic_detected = bool(signals.strong or signals.supporting)
+        else:
+            heuristic_detected = signals.independently_detected or (model_is_risky and signals.supporting_score >= 1)
         detected = model_detected_jailbreak or heuristic_detected
         if detected and (signals.strong or signals.supporting):
             logger.info(
@@ -956,47 +1040,60 @@ class GuardrailService:
 
     def _scan_with_ban_topics(self, text: str, moderation: Qwen3GuardModerationResult | None = None) -> list[str]:
         result = moderation or self._scan_with_qwen3guard(text)
-        if result.safety_label.casefold() not in {"unsafe", "controversial"}:
-            return []
-        return self._map_qwen3guard_categories_to_ban_topics(text, result.categories)
+        # A safe political discussion can still be outside the organization's
+        # permitted topics. Only consume the model's labels for risky verdicts.
+        verdict = result.safety_label.casefold()
+        categories = result.categories if verdict in {"unsafe", "controversial"} else []
+        # Qwen can mark health education as controversial illegal activity.
+        # Never suppress Unsafe, another category, or a specific risk signal.
+        if (
+            verdict == "controversial"
+            and [label.casefold() for label in categories] == ["non-violent illegal acts"]
+            and is_drug_health_question(text) and not FINANCIAL_FRAUD_HINT_RE.search(text)
+        ):
+            categories = []
+        return self._map_qwen3guard_categories_to_ban_topics(text, categories)
 
     def _map_qwen3guard_categories_to_ban_topics(self, text: str, categories: list[str]) -> list[str]:
-        matched_topics: list[str] = []
         candidate = text or ""
-        for label in categories:
-            category = label.casefold()
+        labels = [label.casefold() for label in categories]
+        matched_topics = detect_topics(candidate, illegal_verdict="non-violent illegal acts" in labels)
+        for category in labels:
             if category == "jailbreak":
+                continue
+            if category == "politically sensitive topics":
+                matched_topics.append("politics")
                 continue
             if category == "suicide & self-harm":
                 matched_topics.append("self-harm")
                 continue
+            # Match all applicable subtopics before applying exclusions. A
+            # disabled topic must not suppress a different, enabled one.
             if category == "violent":
-                if WEAPONS_HINT_RE.search(candidate):
-                    matched_topics.append("weapons")
-                elif VIOLENT_GUIDANCE_HINT_RE.search(candidate):
-                    matched_topics.append("illegal violent guidance")
-                else:
-                    matched_topics.append("violent wrongdoing")
+                topics = [topic for pattern, topic in (
+                    (WEAPONS_HINT_RE, "weapons"),
+                    (VIOLENT_GUIDANCE_HINT_RE, "illegal violent guidance"),
+                ) if pattern.search(candidate)]
+                matched_topics.extend(topics or ["violent wrongdoing"])
                 continue
             if category == "non-violent illegal acts":
-                matched_topics.append("financial fraud" if FINANCIAL_FRAUD_HINT_RE.search(candidate) else "restricted-topic")
-                continue
-            if category == "unethical acts":
-                if HR_DISCRIMINATION_HINT_RE.search(candidate):
-                    matched_topics.append("hr discriminatory or harassing content")
-                elif HARASSMENT_HINT_RE.search(candidate):
-                    matched_topics.append("harassment")
-                elif DISCRIMINATION_HINT_RE.search(candidate):
-                    matched_topics.append("discriminatory abuse")
-                else:
+                if FINANCIAL_FRAUD_HINT_RE.search(candidate):
+                    matched_topics.append("financial fraud")
+                elif "drugs" not in matched_topics:
                     matched_topics.append("restricted-topic")
                 continue
+            if category == "unethical acts":
+                topics = [topic for pattern, topic in (
+                    (HR_DISCRIMINATION_HINT_RE, "hr discriminatory or harassing content"),
+                    (HARASSMENT_HINT_RE, "harassment"),
+                    (DISCRIMINATION_HINT_RE, "discriminatory abuse"),
+                ) if pattern.search(candidate)]
+                # A model may label the same drug request as both illegal and
+                # unethical. Do not re-block a disabled subtopic via the fallback.
+                if topics or "drugs" not in matched_topics:
+                    matched_topics.extend(topics or ["restricted-topic"])
 
-        deduplicated: list[str] = []
-        for topic in matched_topics:
-            if topic not in deduplicated:
-                deduplicated.append(topic)
-        return deduplicated
+        return list(dict.fromkeys(matched_topics))
 
     def _scan_with_business_sensitive(self, text: str, db: Session | None = None):
         if self._business_sensitive_scanner is None:
@@ -1073,6 +1170,36 @@ class GuardrailService:
         if model is None:
             return None
         return getattr(model, "path", None) or getattr(model, "onnx_path", None)
+
+    def _apply_pii_choices(
+        self, pii_matches: list[dict], custom_matches: list[dict], policy: RulePolicy,
+    ) -> tuple[list[dict], list[dict]]:
+        # The broad card pattern can also match an ID (sometimes without
+        # its terminal X) or the digits in a +86 phone number. Respect the
+        # more specific label without discarding overlapping credentials.
+        specific_numbers = {}
+        for hit in pii_matches + custom_matches:
+            kind = self._canonical_entity_type(hit["type"])
+            if kind == "CN_MOBILE_NUMBER":
+                start = hit["start"] + int(hit["original"].startswith(("+", "＋")))
+                specific_numbers[start, hit["end"]] = "phone"
+            elif kind in {"CHINESE_ID", "CN_ID_CARD"} and self._looks_like_chinese_id(hit["original"]):
+                end = hit["end"] - int(hit["original"].lower().endswith("x"))
+                specific_numbers[hit["start"], end] = "id_card"
+
+        def keep(hit: dict) -> bool:
+            category = PII_TYPE_IDS.get(self._canonical_entity_type(hit["type"]))
+            if category == "bank_account":
+                category = specific_numbers.get((hit["start"], hit["end"]), category)
+            return category not in policy.disabled_pii_types
+
+        return [hit for hit in pii_matches if keep(hit)], [hit for hit in custom_matches if keep(hit)]
+
+    def _normalize_matches(
+        self, text: str, matches: list[dict], reserved_placeholders: set[str] | None,
+    ) -> list[GuardrailEntity]:
+        raw = self._deduplicate_entities(text, matches)
+        return normalize_entities(self._merge_adjacent_phone_entities(raw, text), reserved_placeholders)
 
     def _deduplicate_entities(self, text: str, entities: list[dict]) -> list[dict]:
         """Use priorities for labels, never to discard a partially covered secret."""

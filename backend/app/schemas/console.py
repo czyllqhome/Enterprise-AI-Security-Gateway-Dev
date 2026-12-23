@@ -1,10 +1,10 @@
 from datetime import datetime
-from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, SecretStr, model_validator
 
 from .guardrail import GuardrailEntity
-from ..services.guardrails.business_sensitive_scanner import BusinessSensitiveResult
+from .rule_policy import RulePolicySettings
+from ..services.guardrails.business_sensitive_scanner import BusinessSensitiveProvider, BusinessSensitiveResult
 
 
 class ConsoleSummaryResponse(BaseModel):
@@ -33,36 +33,56 @@ class ScannerStatus(BaseModel):
 
 
 class BusinessSensitiveScannerOption(BaseModel):
-    provider: Literal["ollama", "qwen", "openrouter", "bedrock"]
+    provider: BusinessSensitiveProvider
     model: str
     label: str
     description: str
 
 
+class EnterpriseBusinessConnection(BaseModel):
+    base_url: str
+    has_api_key: bool
+    key_encryption_enabled: bool
+
+
 class BusinessSensitiveScannerConfig(BaseModel):
-    provider: Literal["ollama", "qwen", "openrouter", "bedrock"]
+    provider: BusinessSensitiveProvider
     model: str
     options: list[BusinessSensitiveScannerOption]
     configured: bool
     detail: str
+    enterprise: EnterpriseBusinessConnection | None = None
 
 
 class ConsoleScannersResponse(BaseModel):
     scanners: list[ScannerStatus]
     enabled_scanners: list[str]
     strict_mode: bool
+    rule_policy: RulePolicySettings = RulePolicySettings()
     business_sensitive_config: BusinessSensitiveScannerConfig | None = None
     pii_config: dict | None = None
 
 
 class ConsoleScannersUpdateRequest(BaseModel):
-    enabled_scanners: list[str]
+    model_config = ConfigDict(extra="forbid")
+    enabled_scanners: list[str] | None = None
     strict_mode: bool | None = None
+    rule_policy: RulePolicySettings | None = None
+
+    @model_validator(mode="after")
+    def require_setting(self):
+        if (self.enabled_scanners is None and self.strict_mode is None
+                and (self.rule_policy is None or not self.rule_policy.model_fields_set)):
+            raise ValueError("Provide a scanner setting to update.")
+        return self
 
 
 class BusinessSensitiveScannerConfigUpdateRequest(BaseModel):
-    provider: Literal["ollama", "qwen", "openrouter", "bedrock"]
+    model_config = ConfigDict(extra="forbid")
+    provider: BusinessSensitiveProvider
     model: str | None = None
+    base_url: str | None = None
+    api_key: SecretStr | None = None
 
 
 class LastScanResponse(BaseModel):

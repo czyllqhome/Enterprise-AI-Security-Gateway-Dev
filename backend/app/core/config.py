@@ -9,6 +9,8 @@ BASE_DIR = Path(__file__).resolve().parents[2]
 PROJECT_ROOT = BASE_DIR.parent
 DEFAULT_DATABASE_URL = "postgresql+psycopg://ai_guard_user:change-me-strong-password@127.0.0.1:5432/ai_guard"
 DEFAULT_QWEN3GUARD_MODEL = "Qwen/Qwen3Guard-Gen-4B"
+# Total original bytes in a model request, including files sent in earlier turns.
+ATTACHMENT_REQUEST_MAX_BYTES = 20 * 1024 * 1024
 
 
 class Settings(BaseSettings):

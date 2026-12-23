@@ -21,6 +21,31 @@ class LogEntryResponse(BaseModel):
     model_config = {"from_attributes": True}
 
 
+AttachmentDecision = Literal["allow", "needs_confirmation", "block", "unknown"]
+
+
+class AttachmentAuditFinding(BaseModel):
+    type: str
+    location: str
+
+
+class AttachmentLogResponse(BaseModel):
+    id: int
+    extension: str
+    uploaded_by: str
+    display_name: str | None
+    created_at: datetime
+    status: str
+    decision: AttachmentDecision
+    duration_ms: float | None
+    findings: list[AttachmentAuditFinding]
+
+
+class AttachmentLogPage(BaseModel):
+    items: list[AttachmentLogResponse]
+    total: int
+
+
 UserAuditAction = Literal["login", "user_created", "user_deleted", "password_reset", "password_changed"]
 
 

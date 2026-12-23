@@ -1,7 +1,10 @@
-from openai import APIConnectionError, APIError, APITimeoutError, AuthenticationError, BadRequestError, OpenAI
+from openai import (
+    APIConnectionError, APIError, APITimeoutError, AuthenticationError, BadRequestError, DefaultHttpxClient, OpenAI,
+)
 
-from .base import BaseLLMClient
+from ...core.config import ATTACHMENT_REQUEST_MAX_BYTES
 from .attachments import responses_messages
+from .base import BaseLLMClient
 
 
 class LLMProviderError(Exception):
@@ -20,9 +23,10 @@ class OpenAIClient(BaseLLMClient):
         self.provider_label = provider_label
         self.attachment_capabilities = attachment_capabilities or {}
         self.client = OpenAI(
-            api_key=api_key or None,
+            api_key=api_key,
             base_url=base_url,
             default_headers=default_headers,
+            http_client=DefaultHttpxClient(follow_redirects=False),
         )
 
     def chat(self, messages: list[dict], model: str) -> str:
@@ -44,15 +48,17 @@ class OpenAIClient(BaseLLMClient):
         except AuthenticationError as exc:
             raise LLMProviderError(f"{self.provider_label} authentication failed. Check the saved API key.") from exc
         except BadRequestError as exc:
-            raise LLMProviderError(f"{self.provider_label} rejected the request: {exc}") from exc
+            raise LLMProviderError(f"{self.provider_label} rejected the request. Check the model and parameters.") from exc
         except (APIConnectionError, APITimeoutError) as exc:
             raise LLMProviderError(
                 f"{self.provider_label} connection failed. Check network access and the saved base URL."
             ) from exc
         except APIError as exc:
-            raise LLMProviderError(f"{self.provider_label} request failed: {exc}") from exc
+            raise LLMProviderError(f"{self.provider_label} request failed.") from exc
+        except LLMProviderError:
+            raise
         except Exception as exc:
-            raise LLMProviderError(f"Unexpected {self.provider_label} client failure: {exc}") from exc
+            raise LLMProviderError(f"Unexpected {self.provider_label} client failure.") from exc
 
         if response.choices and response.choices[0].message and response.choices[0].message.content:
             return response.choices[0].message.content.strip()
@@ -69,7 +75,7 @@ class OpenAIClient(BaseLLMClient):
                         f"Original {attachment.mime_type} input is not enabled for {self.provider_label}/{model}.",
                     )
                 total += len(attachment.content)
-        if total > 20 * 1024 * 1024:
+        if total > ATTACHMENT_REQUEST_MAX_BYTES:
             raise LLMProviderError("Original attachments exceed the 20 MB request budget.")
 
     def stream_chat(self, messages: list[dict], model: str):
@@ -94,12 +100,12 @@ class OpenAIClient(BaseLLMClient):
         except AuthenticationError as exc:
             raise LLMProviderError(f"{self.provider_label} authentication failed. Check the saved API key.") from exc
         except BadRequestError as exc:
-            raise LLMProviderError(f"{self.provider_label} rejected the request: {exc}") from exc
+            raise LLMProviderError(f"{self.provider_label} rejected the request. Check the model and parameters.") from exc
         except (APIConnectionError, APITimeoutError) as exc:
             raise LLMProviderError(
                 f"{self.provider_label} connection failed. Check network access and the saved base URL."
             ) from exc
         except APIError as exc:
-            raise LLMProviderError(f"{self.provider_label} request failed: {exc}") from exc
+            raise LLMProviderError(f"{self.provider_label} request failed.") from exc
         except Exception as exc:
-            raise LLMProviderError(f"Unexpected {self.provider_label} client failure: {exc}") from exc
+            raise LLMProviderError(f"Unexpected {self.provider_label} client failure.") from exc

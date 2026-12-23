@@ -37,6 +37,31 @@ it("retains the active PII engine, request windows and drill-downs on sparse dat
   expect(screen.getByText("暂无风险命中记录")).toBeTruthy();
 });
 
+it("explains user totals, scanned inputs, replies and the configured threshold on hover, focus or tap", async () => {
+  api.mockResolvedValueOnce({
+    token_limit: 8000, total_tokens: 0, total_requests: 0, total_users: 0, over_limit_events: 0,
+    input_tokens: 0, output_tokens: 0, encoding_name: "test", trend: [], users: [],
+  });
+  render(<TokenUsagePage />);
+  const table = within(await screen.findByRole("table"));
+  const total = table.getByRole("columnheader", { name: "总量" });
+  fireEvent.mouseEnter(total);
+  expect(screen.getByRole("tooltip").textContent).toContain("累计输入 Token + 累计输出 Token");
+  fireEvent.mouseLeave(total);
+  expect(screen.queryByRole("tooltip")).toBeNull();
+  const pair = table.getByRole("button", { name: "输入 / 输出" });
+  fireEvent.focus(pair);
+  const tip = screen.getByRole("tooltip");
+  expect(pair.getAttribute("aria-describedby")).toBe(tip.id);
+  expect(tip.textContent).toMatch(/原文.*脱敏文本.*拦截.*原始回复.*计 0/);
+  fireEvent.keyDown(window, { key: "Escape" });
+  expect(screen.queryByRole("tooltip")).toBeNull();
+  fireEvent.click(table.getByRole("button", { name: "最大单次输入 / 阈值" }));
+  expect(screen.getByRole("tooltip").textContent).toContain("达到或超过 8,000 Token");
+  fireEvent.scroll(window);
+  expect(screen.queryByRole("tooltip")).toBeNull();
+});
+
 it("retries usage loading, filters by model and distinguishes approaching from hitting the limit", async () => {
   const base = {
     primary_provider: "local", latest_activity: null, request_count: 1, input_tokens: 95, max_input_tokens: 95,

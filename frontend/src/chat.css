@@ -36,6 +36,35 @@
 .review-toggle { color: var(--green); }
 .review-toggle:hover, .review-toggle.active { background: #e7f5f0; }
 .review-toggle[data-blocked="true"] { color: var(--red); background: #fdf0ef; }
+.personal-rules.action-dialog { width: min(540px, 100% - 24px); max-height: calc(100dvh - 30px); }
+.personal-rules[open] { display: flex; flex-direction: column; }
+.personal-rules h2, .personal-rules-tools, .personal-rules-tools button, .personal-rule > div,
+.personal-rule-edit, .personal-rule > div label { display: flex; align-items: center; gap: 8px; }
+.personal-rules h2 svg { color: var(--blue); }
+.personal-rules-body { overflow: auto; overscroll-behavior: contain; padding: 16px 22px 22px; font-size: 13px; color: #48566c; }
+.personal-rules-body > * + * { margin-top: 10px; }
+.rules-change-notice { color: var(--orange); }
+.personal-rules-tools { justify-content: space-between; font-size: 12px; color: var(--muted); }
+.personal-rules-tools button { color: var(--blue); font-weight: 500; font-size: 13px; gap: 4px; min-height: 32px; }
+.personal-rules-empty { text-align: center; background: var(--soft); border-radius: 8px; padding: 20px 12px; }
+.personal-rule { margin-inline: 0; min-width: 0; padding: 7px 9px; border: 1px solid var(--line); border-radius: 9px; }
+.personal-rule + .personal-rule { margin-top: 8px; }
+.personal-rule-edit { flex: 1; min-width: 0; min-height: 34px; color: var(--ink); }
+.personal-rule-edit strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.personal-rule-edit[aria-expanded="true"] svg { transform: rotate(180deg); }
+.personal-rule small { color: #5a697d; font-size: 12px; font-weight: 400; flex: none; }
+.personal-rule > div label { cursor: pointer; gap: 4px; }
+.personal-rule > div input { margin: 0; width: 15px; height: 15px; }
+.personal-rule > label { padding: 7px 5px; gap: 4px; }
+.personal-rule textarea { min-height: 72px; resize: vertical; }
+.personal-rules footer [role="alert"] { flex: 1 0 100%; font-size: 12px; }
+@media (max-width: 480px) {
+  .personal-rules-body, .personal-rules.action-dialog :is(header, footer) { padding-inline: 14px; }
+  .personal-rule > div, .personal-rule-edit { gap: 4px; }
+}
+@media (max-height: 430px) {
+  .personal-rules[open] { display: block; }
+}
 .chat-split { display: flex; min-height: 0; flex: 1; position: relative; }
 .chat-column {
   flex: 1;
@@ -117,6 +146,8 @@
 .sample-picker { color: var(--muted); }
 .sample-picker svg:first-child { color: currentColor; }
 .chat-status { color: var(--muted); text-align: center; font-size: 12px; margin-top: 12px; max-height: 64px; overflow: auto; overflow-wrap: anywhere; }
+.attachment-support { text-align: center; color: #526176; font-size: 12px; margin-top: 10px; overflow-wrap: anywhere; }
+.attachment-support + .chat-status { margin-top: 3px; }
 .drag-target {
   position: absolute;
   inset: 10px;
@@ -134,19 +165,109 @@
 }
 
 /* Attachment inspection */
-.attachment-preview { margin: 0 0 12px; padding: 10px 12px; font-size: 12px; color: var(--muted); border-radius: 8px; background: var(--soft); max-height: 19dvh; overflow: auto; overflow-wrap: anywhere; }
-.attachment-preview.blocked { background: #fff3f1; color: #9e3337; }
-.attachment-preview-head { display: flex; align-items: center; gap: 9px; }
-.attachment-preview-head > svg { color: var(--green); }
-.blocked .attachment-preview-head > svg { color: var(--red); }
+/* The same status palette is used for the file chip and the full report. */
+.attachment-preview, .attachment-dialog { --tone: var(--blue); --tint: var(--blue-soft); }
+:is(.attachment-preview, .attachment-dialog)[data-state="passed"] { --tone: var(--green); --tint: #e9f6f1; }
+:is(.attachment-preview, .attachment-dialog)[data-state="blocked"] { --tone: var(--red); --tint: #fff0ee; }
+:is(.attachment-preview, .attachment-dialog):is([data-state="review"], [data-state="incomplete"]) {
+  --tone: var(--orange);
+  --tint: #fff5e4;
+}
+.attachment-preview { margin-bottom: 12px; padding: 9px 10px; border-radius: 9px; background: var(--tint); color: var(--tone); }
+.attachment-preview-head { display: flex; align-items: center; gap: 8px; }
 .attachment-preview-head > div { min-width: 0; flex: 1; }
 .attachment-preview-head strong, .attachment-preview-head small { display: block; }
 .attachment-preview-head strong { color: var(--ink); font-size: 13px; }
-.attachment-preview-head small { font-size: 12px; }
-.attachment-preview .secondary-btn { min-height: 28px; font-size: 12px; padding: 4px 8px; margin: 8px 8px 0 0; }
-.attachment-preview p, .attachment-preview details { margin-top: 6px; }
-.attachment-preview summary { color: var(--blue); }
-.attachment-preview pre { background: var(--surface); white-space: pre-wrap; padding: 10px; border-radius: 6px; font: inherit; color: var(--ink); }
+.attachment-preview-head small, .attachment-preview p { font-size: 12px; }
+.attachment-preview p { margin: 4px 0 0 26px; }
+.attachment-open { display: inline-flex; align-items: center; font-size: 12px; font-weight: 600; min-height: 32px; }
+.attachment-open:hover:not(:disabled), .attachment-findings button:hover { text-decoration: underline; }
+.attachment-preview[data-incompatible="true"] { --tone: #87510f; --tint: #fff6e7; }
+.attachment-compatibility { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 9px; margin: 6px 0 2px 26px; min-width: 0; }
+.composer > .attachment-compatibility { margin: 0 0 10px; padding: 10px 12px; color: #87510f; background: #fff6e7; border-radius: 8px; }
+.attachment-compatibility > p { flex: 1 0 100%; margin: 0; font-size: 12px; overflow-wrap: anywhere; }
+.attachment-compatibility select, .attachment-compatibility .secondary-btn {
+  width: auto;
+  max-width: 100%;
+  min-height: 30px;
+  padding: 4px 8px;
+  font-size: 12px;
+  color: #354667;
+  text-overflow: ellipsis;
+}
+@container chat (max-width: 480px) {
+  .attachment-compatibility, .attachment-preview p { margin-left: 0; }
+  .attachment-preview-head { flex-wrap: wrap; gap: 4px; }
+  .attachment-preview-head > div { min-width: 78px; }
+  .attachment-support { font-size: 11px; }
+}
+
+.attachment-dialog {
+  --gutter: clamp(16px, 4vw, 24px);
+  width: min(600px, 100% - 24px);
+  max-width: none;
+  max-height: min(820px, 100dvh - 32px);
+  padding: 0;
+  border: none;
+  border-radius: 16px;
+  background: var(--surface);
+  color: var(--ink);
+  box-shadow: 0 16px 60px #0d214543;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+}
+.attachment-dialog[open] { display: flex; flex-direction: column; }
+.attachment-dialog::backdrop { background: rgb(11 27 55 / 45%); }
+.attachment-dialog header { display: flex; align-items: flex-start; gap: 12px; padding: 22px var(--gutter) 18px; }
+.attachment-emblem { display: grid; place-items: center; flex: none; width: 44px; height: 44px; border-radius: 12px; background: var(--tint); color: var(--tone); }
+.attachment-dialog header .icon-btn { margin: -5px -6px 0 auto; }
+.attachment-dialog h2 { font-size: 18px; line-height: 1.4; }
+.attachment-dialog header p { margin-top: 4px; color: #526176; }
+.attachment-report { overflow: auto; overscroll-behavior: contain; scrollbar-width: thin; padding: 0 var(--gutter) 20px; }
+.attachment-report > * + * { margin-top: 18px; }
+.attachment-info, .attachment-info span, .attachment-info > div > div { display: flex; align-items: center; }
+.attachment-info { gap: 10px; padding: 10px 14px; background: var(--soft); border-radius: 9px; }
+.attachment-info svg { color: #576d8e; }
+.attachment-info > div > div { flex-wrap: wrap; gap: 3px 15px; margin-top: 2px; }
+.attachment-info span, .attachment-report > p, .attachment-findings p { color: #59687e; font-size: 12px; gap: 4px; }
+.attachment-privacy { display: flex; align-items: center; }
+.attachment-report ul { margin: 6px 0 0; padding-left: 16px; }
+.attachment-image p, .attachment-image li { font-size: 12px; color: #59687e; }
+.attachment-image li { padding: 3px 0; }
+.attachment-image li[data-blocked="true"] { color: var(--red); font-weight: 600; }
+.attachment-custom { color: #526176; background: var(--soft); border-radius: 4px; padding: 1px 5px; font-size: 12px; }
+.attachment-findings h3 { display: flex; align-items: baseline; gap: 8px; font-size: 14px; }
+.attachment-findings h3 span { color: var(--muted); font-size: 12px; font-weight: 400; }
+.attachment-findings ul { list-style: none; padding: 0; }
+.attachment-findings li { display: flex; gap: 8px 12px; justify-content: space-between; padding: 10px 0; }
+.attachment-findings li + li { border-top: 1px solid var(--line); }
+.attachment-findings li > div { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 8px; min-width: 0; }
+.attachment-findings li > span { display: flex; gap: 4px; align-items: baseline; color: #59687e; max-width: 45%; font-size: 12px; }
+.attachment-findings li > span svg { transform: translateY(2px); }
+.attachment-findings small { color: var(--orange); font-size: 12px; }
+.attachment-findings small[data-risk="high"] { color: var(--red); }
+.attachment-findings mark { padding: 2px 6px; border-radius: 4px; background: var(--tint); color: var(--tone); font: 13px/1.6 Consolas, monospace; }
+.attachment-findings button, .attachment-remove { display: inline-flex; gap: 5px; align-items: center; min-height: 32px; }
+.attachment-findings button { color: var(--blue); font-size: 12px; }
+.attachment-findings button[aria-expanded="true"] svg { transform: rotate(180deg); }
+.attachment-dialog footer { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; border-top: 1px solid var(--line); padding: 15px var(--gutter); }
+.attachment-remove { color: #526176; margin-right: auto; }
+.attachment-remove:hover { color: var(--red); }
+@media (max-width: 510px) {
+  .attachment-dialog header { gap: 8px; padding-block: 16px; }
+  .attachment-emblem { width: 32px; height: 32px; border-radius: 9px; }
+  .attachment-emblem svg { width: 20px; }
+  .attachment-dialog h2 { font-size: 16px; }
+  .attachment-findings li { flex-direction: column; gap: 5px; }
+  .attachment-findings li > span { max-width: none; }
+  .attachment-dialog footer button { padding-inline: 8px; gap: 4px; }
+  .attachment-dialog footer button svg { display: none; }
+}
+@media (max-height: 430px) {
+  .attachment-dialog[open] { display: block; }
+}
+
 /* Review results are separate from the transcript so confirmation stays reachable. */
 .review-pending { font-size: 12px; color: var(--green); margin: 0 4px 10px; display: flex; align-items: center; gap: 5px; }
 .send-review {

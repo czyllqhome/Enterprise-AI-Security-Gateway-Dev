@@ -1,11 +1,11 @@
 import { useEffect, useRef, useState } from "react";
-import { ChevronRight, Circle, X } from "lucide-react";
+import { BriefcaseBusiness, ChevronDown, ChevronRight, Circle, CodeXml, Fingerprint, Regex, ShieldAlert, ShieldCheck, X } from "lucide-react";
 import { PageTitle } from "../../components/PageTitle";
 import { apiFetch } from "../../api/client";
-import type { ConsoleScannersResponse, Scanner as ScannerStatus } from "../../api/types";
+import type { ConsoleScannersResponse } from "../../api/types";
 import { useDemoAdmin } from "../../state/AuthContext";
 import { formatDateTime } from "../../utils/format";
-import { piiPlatforms } from "./rulePlatforms";
+import { governanceRules, type GovernanceRule } from "./ruleCoverage";
 
 type RequestWindowKey = "1h" | "6h" | "24h" | "7d" | "1m" | "3m" | "6m" | "1y";
 
@@ -103,7 +103,7 @@ const categories: Record<string, [string, string]> = {
   pii_or_secret: ["个人信息与凭据", "涉及个人信息、登录凭据、API 密钥或访问令牌。"],
   business_sensitive: ["商务敏感", "涉及合同、价格、投标、产品规格或客户资料。"],
   source_code: ["源代码", "涉及代码片段或内部实现细节。"],
-  restricted_topic: ["限制主题", "命中限制主题或企业内容策略。"],
+  restricted_topic: ["内容安全", "命中已配置的违规主题。"],
   document_risk: ["文件风险", "被安全策略拦截、需要复核或审核失败的文件。"],
   manual_rejection: ["人工拒绝", "在审阅环节被拒绝的请求。"],
   other: ["其他", "未归入上述类别的安全事件。"],
@@ -119,7 +119,7 @@ const windowLabels: Record<RequestWindowKey, string> = {
   "1m": "30 天", "3m": "90 天", "6m": "180 天", "1y": "1 年",
 };
 
-type ShowInsight = (insight: Insight, pin?: boolean) => void;
+type ShowInsight = (insight: Insight | GovernanceRule, pin?: boolean) => void;
 type InsightEvents = { onInsight: ShowInsight; onLeave: () => void };
 
 type RiskCategoryDatum = {
@@ -133,10 +133,10 @@ type RiskCategoryDatum = {
 export function DashboardPage() {
   const demo = useDemoAdmin();
   const [dashboard, setDashboard] = useState<DashboardData | null>(null);
-  const [scanners, setScanners] = useState<ScannerStatus[]>([]);
+  const [scanners, setScanners] = useState<GovernanceRule[]>([]);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [selectedWindow, setSelectedWindow] = useState<RequestWindowKey>("24h");
-  const [insight, setInsight] = useState<Insight | null>(null);
+  const [insight, setInsight] = useState<Insight | GovernanceRule | null>(null);
   const hideTimer = useRef<number | null>(null);
   const pinned = useRef(false);
 
@@ -167,14 +167,14 @@ export function DashboardPage() {
           return;
         }
         setDashboard(normalizeDashboardData(dashboardData));
-        setScanners(mapDashboardScanners(scannerData, demo));
+        setScanners(governanceRules(scannerData, demo));
         setLoadError(null);
       })
       .catch((error: unknown) => {
         if (!alive) {
           return;
         }
-        setLoadError(!demo && error instanceof Error ? error.message : "无法加载安全驾驶舱数据。");
+        setLoadError(!demo && error instanceof Error ? error.message : "无法加载 AI 治理数据。");
       });
     return () => {
       alive = false;
@@ -184,9 +184,9 @@ export function DashboardPage() {
   if (!dashboard) {
     return (
       <>
-        <PageTitle title="安全驾驶舱" />
+        <PageTitle title="AI 治理总览" />
         {loadError ? <p className="error-text" role="alert">{loadError}</p> :
-          <div className="panel muted" role="status">正在加载安全数据…</div>}
+          <div className="panel muted" role="status">正在加载治理数据…</div>}
       </>
     );
   }
@@ -194,7 +194,11 @@ export function DashboardPage() {
   const selectedPosture = dashboard.request_windows.find((item) => item.key === selectedWindow) ?? dashboard.request_windows[0];
 
   const showInsight: ShowInsight = (nextInsight, pin = false) => {
-    if (pinned.current && !pin) return;
+    if (pinned.current && !pin && !("coverage" in nextInsight)) return;
+    if (pin && pinned.current && nextInsight === insight) {
+      closeInsight();
+      return;
+    }
     pinned.current = pin;
     if (hideTimer.current) {
       window.clearTimeout(hideTimer.current);
@@ -217,11 +221,12 @@ export function DashboardPage() {
   };
 
   const events = { onInsight: showInsight, onLeave: scheduleHide };
+  const activeRule = insight && "coverage" in insight ? insight : null;
   return (
     <>
-      <PageTitle title="安全驾驶舱" subtitle="查看网关请求、风险事件与检测规则运行状态" />
+      <PageTitle title="AI 治理总览" subtitle="了解企业 AI 使用情况、风险趋势与安全策略覆盖范围" />
       <div className="admin-dashboard">
-        <ScannerStatusGrid scanners={scanners} {...events} />
+        <ScannerStatusGrid scanners={scanners} selected={activeRule} onEnter={holdPanel} onClose={closeInsight} {...events} />
         <RiskPosturePanel
           selected={selectedPosture}
           windows={dashboard.request_windows}
@@ -251,31 +256,86 @@ export function DashboardPage() {
           <ManagementActions data={dashboard} {...events} />
           <IncidentFeed incidents={dashboard.incidents} {...events} />
         </section>
-        <InsightDetailPanel insight={insight} onEnter={holdPanel} onLeave={scheduleHide} onClose={closeInsight} />
+        <InsightDetailPanel insight={insight && "coverage" in insight ? null : insight} onEnter={holdPanel} onLeave={scheduleHide} onClose={closeInsight} />
       </div>
     </>
   );
 }
 
-function ScannerStatusGrid({ scanners, onInsight, onLeave }: { scanners: ScannerStatus[] } & InsightEvents) {
+const ruleIcons = {
+  bancode: CodeXml, prompt_injection: ShieldAlert, ban_topics: ShieldCheck,
+  pii: Fingerprint, business_sensitive: BriefcaseBusiness, custom_regex: Regex,
+};
+
+function ScannerStatusGrid({ scanners, selected, onInsight, onEnter, onLeave, onClose }: {
+  scanners: GovernanceRule[];
+  selected: GovernanceRule | null;
+  onEnter: () => void;
+  onClose: () => void;
+} & InsightEvents) {
+  const container = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (!selected) return;
+    function dismiss(event: PointerEvent) {
+      if (!container.current?.contains(event.target as Node)) onClose();
+    }
+    document.addEventListener("pointerdown", dismiss);
+    return () => document.removeEventListener("pointerdown", dismiss);
+  }, [selected, onClose]);
+
   return (
-    <div className="scanner-status-grid" aria-label="检测规则运行状态">
-      {scanners.map((scanner) => {
-        const status = getScannerStatus(scanner);
-        return (
-          <button
-            key={scanner.id}
-            className={`scanner-status-card ${status.toLowerCase()}`}
-            onClick={() => onInsight(scannerInsight(scanner), true)}
-            onMouseEnter={() => onInsight(scannerInsight(scanner))}
-            onMouseLeave={onLeave}
-          >
-            <span>{scanner.name}</span>
-            <strong><Circle size={6} fill="currentColor" />{scannerLabels[status]}</strong>
-          </button>
-        );
-      })}
-    </div>
+    <section className="rule-overview" ref={container} aria-label="检测规则运行状态"
+      onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) onLeave(); }}>
+      <div className="scanner-status-grid">
+        {scanners.map((scanner) => {
+          const status = getScannerStatus(scanner);
+          const Icon = ruleIcons[scanner.id as keyof typeof ruleIcons];
+          const open = selected?.id === scanner.id;
+          return (
+            <button
+              type="button"
+              key={scanner.id}
+              className={`scanner-status-card ${status.toLowerCase()}`}
+              aria-expanded={open}
+              aria-controls={open ? "rule-coverage" : undefined}
+              aria-describedby={open ? "rule-coverage-content" : undefined}
+              onClick={() => onInsight(scanner, true)}
+              onMouseEnter={() => { if (open) onEnter(); else onInsight(scanner); }}
+              onFocus={() => { if (!open) onInsight(scanner); }}
+              onMouseLeave={onLeave}
+            >
+              <span className="rule-icon"><Icon size={18} /><ChevronDown size={14} /></span>
+              <span>{scanner.name}{scanner.engine && <span className="visually-hidden"> {scanner.engine}</span>}</span>
+              <strong><Circle size={6} fill="currentColor" />{scannerLabels[status]}
+                {status === "Active" && scanner.id === "ban_topics" && <span>· {scanner.coverage.items.length} 类主题</span>}
+              </strong>
+            </button>
+          );
+        })}
+      </div>
+      {selected && <aside id="rule-coverage" className="rule-coverage" aria-label={selected.name + "识别范围"}
+        onMouseEnter={onEnter} onMouseLeave={onLeave} onFocus={onEnter}>
+        <div className="rule-coverage-intro">
+          <h2>{selected.name}</h2>
+          {selected.engine && <p>{selected.engine} · 本地识别</p>}
+          <p>{selected.coverage.summary}</p>
+          <div className="rule-availability">
+            <span>{selected.enabled ? "已启用" : "未启用"}</span>
+            <span>{selected.available ? "服务可用" : "服务不可用"}</span>
+          </div>
+          {selected.detail && <details><summary>运行详情</summary><p>{selected.detail}</p></details>}
+        </div>
+        <div id="rule-coverage-content">
+          <h3>{selected.coverage.scope}</h3>
+          {selected.coverage.items.length > 0
+            ? <ul>{selected.coverage.items.map((label) => <li key={label}>{label}</li>)}</ul>
+            : <p>当前未选择任何类别。</p>}
+          {!!selected.coverage.excluded?.length && <p className="excluded-categories">已关闭 · {selected.coverage.excluded.join("、")}</p>}
+          {!selected.active && <p className="rule-warning">此规则当前未运行，以上为配置范围。</p>}
+        </div>
+        <button type="button" className="icon-btn" onClick={onClose} aria-label="关闭详情"><X size={16} /></button>
+      </aside>}
+    </section>
   );
 }
 
@@ -680,8 +740,8 @@ function WeeklyTrend({ data, onInsight, onLeave }: { data: DashboardData } & Ins
 
 function GovernanceList({ data, onInsight, onLeave }: { data: DashboardData } & InsightEvents) {
   const items = [
-    { label: "运行中 / 全部检测规则", value: `${data.governance.active_scanners}/${data.governance.total_scanners}`, count: data.governance.active_scanners, summary: "已启用且可用的检测规则数量与检测规则总数。" },
-    { label: "已配置提供商", value: data.governance.configured_providers, count: data.governance.configured_providers, summary: "已配置访问凭据的模型提供商。" },
+    { label: "运行中 / 全部检测规则", value: `${data.governance.active_scanners}/${data.governance.total_scanners}`, count: data.governance.active_scanners, summary: "已启用且可用的输入检测规则数量与输入检测规则总数。" },
+    { label: "已配置提供商", value: data.governance.configured_providers, count: data.governance.configured_providers, summary: "已保存平台配置，并已填写该平台所需的密钥。连接状态请在模型与密钥页测试。" },
     { label: "对话审计记录", value: formatNumber(data.governance.audit_logs), count: data.governance.audit_logs, summary: "记录了请求及安全策略的处理结果。" },
     { label: "上传文件", value: formatNumber(data.governance.uploaded_files), count: data.governance.uploaded_files, summary: "进入网关文件审核流程的上传文件。" },
     { label: "高风险文件", value: data.governance.high_risk_files, count: data.governance.high_risk_files, summary: "文件审核中被标记为高风险的文件。" },
@@ -854,37 +914,6 @@ function buildEmptyRequestWindows(): DashboardData["request_windows"] {
   }));
 }
 
-function mapDashboardScanners({ scanners, pii_config }: ConsoleScannersResponse, demo: boolean): ScannerStatus[] {
-  const sourceScanner = scanners.find((scanner) => scanner.id === "bancode");
-  const promptScanner = scanners.find((scanner) => scanner.id === "prompt_injection");
-  const ethicsScanner = scanners.find((scanner) => scanner.id === "ban_topics");
-  const privacyScanner = scanners.find((scanner) => scanner.id === "pii" || scanner.id === "privacy_filter");
-  const businessScanner = scanners.find((scanner) => scanner.id === "business_sensitive");
-  const customScanner = scanners.find((scanner) => scanner.id === "custom_regex");
-  const piiName = demo ? (pii_config ? `PII · ${piiPlatforms[pii_config.engine]}` : "个人信息") : privacyScanner?.name;
-  return [
-    remapScanner(sourceScanner, "source_code", "源代码"),
-    remapScanner(promptScanner, "prompt_injection", "提示注入"),
-    remapScanner(ethicsScanner, "ai_ethical", "限制主题"),
-    remapScanner(privacyScanner, "privacy_information", piiName || "个人信息"),
-    remapScanner(businessScanner, "business_sensitive", "商务敏感内容"),
-    remapScanner(customScanner, "custom_rule", "自定义正则"),
-  ].map((scanner) => demo ? { ...scanner, detail: "" } : scanner);
-}
-
-function remapScanner(scanner: ScannerStatus | undefined, id: string, name: string): ScannerStatus {
-  return {
-    id,
-    name,
-    enabled: scanner?.enabled ?? false,
-    available: scanner?.available ?? false,
-    active: scanner?.active ?? false,
-    detail: scanner?.detail === "Local PII detection. Files containing PII must be edited and uploaded again."
-      ? "在本地检测个人身份信息，含个人身份信息的文件需修改后重新上传。"
-      : scanner?.detail ?? "暂未获取到检测规则状态。",
-  };
-}
-
 function buildRiskCategoryData(data: DashboardData): RiskCategoryDatum[] {
   const total = data.intervention_types.reduce((sum, item) => sum + item.count, 0);
   if (total <= 0) {
@@ -903,16 +932,16 @@ function zeroLike(points: number[]) {
   return Array.from({ length: Math.max(points.length, 2) }, () => 0);
 }
 
-const scannerLabels = { Disabled: "已停用", Active: "运行中", Unavailable: "不可用" };
+const scannerLabels = { Disabled: "已停用", Active: "运行中", Unavailable: "不可用", Empty: "未选类别" };
 
-function getScannerStatus(scanner: ScannerStatus) {
+function getScannerStatus(scanner: GovernanceRule) {
   if (!scanner.enabled) {
     return "Disabled";
   }
-  if (!scanner.available) {
+  if (!scanner.available || !scanner.active) {
     return "Unavailable";
   }
-  return scanner.active ? "Active" : "Disabled";
+  return scanner.coverage.items.length ? "Active" : "Empty";
 }
 
 function getRiskPosture(windowItem: DashboardData["request_windows"][number]) {
@@ -960,16 +989,6 @@ function seriesColor(key: string) {
 
 function formatNumber(value: number) {
   return new Intl.NumberFormat("en-US").format(value);
-}
-
-function scannerInsight(scanner: ScannerStatus): Insight {
-  return {
-    title: scanner.name,
-    focus: scannerLabels[getScannerStatus(scanner)],
-    summary: scanner.detail,
-    relatedCount: scanner.active ? 1 : 0,
-    details: [scanner.enabled ? "已启用" : "未启用", scanner.available ? "服务可用" : "服务不可用", scanner.active ? "正在执行扫描" : "未运行"],
-  };
 }
 
 function windowInsight(item: DashboardData["request_windows"][number]): Insight {

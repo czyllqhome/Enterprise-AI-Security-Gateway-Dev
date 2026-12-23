@@ -82,6 +82,31 @@ def test_preview_confirm_transmits_file_and_keeps_user_text_separate(chat):
     assert answer.user_message.attachments[0].file_id == chat.record.id
 
 
+def test_attachment_budget_is_shared_by_reload_confirm_replay_and_history(chat, monkeypatch):
+    chat.record.content_type = "application/octet-stream"
+    chat.record.size_bytes = len(chat.bytes)
+    chat.db.commit()
+    first = confirmation(preview(chat))
+    answer = chat.service.confirm_message(first, "alice")
+    assert answer.attachment_context.mime_types == ["application/pdf"]
+    assert answer.attachment_context.size_bytes == len(chat.bytes)
+    assert chat.service.confirm_message(first, "alice").attachment_context == answer.attachment_context
+    chat.service.confirm_message(confirmation(preview(chat, "Again")), "alice")
+    detail = chat.service.session_service.get_session_detail(chat.session.id, "alice")
+    assert detail.attachment_context.size_bytes == 2 * len(chat.bytes)
+    assert detail.attachment_context.mime_types == ["application/pdf"]
+    assert detail.attachment_max_bytes == 20 * 1024 * 1024
+    monkeypatch.setattr(chat.service.settings, "session_detail_message_limit", 1)
+    short = chat.service.session_service.get_session_detail(chat.session.id, "alice")
+    assert len(short.messages) == 1 and short.attachment_context == detail.attachment_context
+    monkeypatch.setattr(chat.service.settings, "chat_context_max_messages", 2)
+    assert chat.service.session_service.get_session_detail(chat.session.id, "alice").attachment_context == answer.attachment_context
+    monkeypatch.setattr(chat.service.settings, "chat_context_token_budget", 1)
+    expired = chat.service.session_service.get_session_detail(chat.session.id, "alice").attachment_context
+    assert expired.size_bytes == 0 and not expired.mime_types
+    assert all("attachments" not in turn for turn in chat.service._build_llm_context(chat.session.id, "alice")[0])
+
+
 def test_changed_original_never_reaches_model(chat):
     result = preview(chat)
     chat.path.write_bytes(b"changed")

@@ -62,7 +62,7 @@ class AttachmentAccessService:
         if identity.owner_user_id != user.id and not is_admin(user):
             raise AttachmentAccessError("Attachment is not accessible.")
         settings_service = SystemSettingService(self.db)
-        policy = current_file_review_policy(settings_service, identity.verified_mime)
+        policy = current_file_review_policy(settings_service, identity.verified_mime, identity.owner_user_id)
         if (record.status != "completed" or identity.decision not in allowed_decisions
                 or identity.reviewed_sha256 != identity.sha256 or identity.review_policy != policy):
             raise AttachmentAccessError("Attachment has not passed the current original-file review policy.")

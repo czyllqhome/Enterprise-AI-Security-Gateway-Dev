@@ -2,7 +2,8 @@ from datetime import datetime
 
 from pydantic import BaseModel, Field
 
-from .messages import MessageResponse
+from ..core.config import ATTACHMENT_REQUEST_MAX_BYTES
+from .messages import AttachmentContext, MessageResponse
 
 
 class SessionCreateRequest(BaseModel):
@@ -24,6 +25,7 @@ class SessionSummary(BaseModel):
     provider: str
     model: str
     attachment_mime_types: list[str] = Field(default_factory=list)
+    attachment_max_bytes: int = ATTACHMENT_REQUEST_MAX_BYTES
     created_at: datetime
     updated_at: datetime
 
@@ -31,4 +33,5 @@ class SessionSummary(BaseModel):
 
 
 class SessionDetail(SessionSummary):
+    attachment_context: AttachmentContext = Field(default_factory=AttachmentContext)
     messages: list[MessageResponse]

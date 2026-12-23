@@ -5,7 +5,7 @@ from ..schemas.file_review_runtime import ExtractedDocument, ExtractedSegmentPay
 from ..schemas.image_recognition import ImageRecognitionConfig, ImageRecognitionResult, apply_thresholds
 from .attachment_integrity import current_file_review_policy
 from .file_extraction_service import image_metadata_document
-from .file_ocr_service import FileOCRService
+from .file_ocr_service import worker_ocr
 from .image_recognition import ImageObservation, ImageRecognitionService
 from .original_file_review import review_local_segments
 from .system_setting_service import SystemSettingService
@@ -13,7 +13,7 @@ from .system_setting_service import SystemSettingService
 
 def review_image_attachment(
     path: Path, content: bytes, mime: str, filename: str, config: ImageRecognitionConfig,
-    guardrails, enabled_scanners, pii_config, db, policy_hash: str, checkpoints=None,
+    guardrails, enabled_scanners, pii_config, db, policy_hash: str, checkpoints=None, rule_policy=None, owner_id=None,
 ) -> tuple[ExtractedDocument, FileReviewResult]:
     document = image_metadata_document(path)
     document.segments.append(ExtractedSegmentPayload("Original filename", filename))
@@ -23,7 +23,7 @@ def review_image_attachment(
     ocr_text = ""
     if needs_local_ocr and document.coverage_complete:
         try:
-            ocr_text = FileOCRService().read_image(path, verify_empty=has_vision)
+            ocr_text = worker_ocr().read_image(path, verify_empty=has_vision)
         except Exception as exc:
             raise RuntimeError("本地 OCR 检查未完成，请检查 OCR 引擎或图片清晰度。") from exc
         if ocr_text:
@@ -40,12 +40,12 @@ def review_image_attachment(
     scanners = [s for s in enabled_scanners if s not in {"prompt_injection", "ban_topics"}]
 
     def local_checks():
-        return review_local_segments(document, guardrails, scanners, db, pii_config, checkpoints)
+        return review_local_segments(document, guardrails, scanners, db, pii_config, checkpoints, rule_policy)
 
     result = local_checks()
     recognition = ImageRecognitionResult(mode=config.mode, provider=config.provider, model=config.model, findings=[])
     result.image_recognition = recognition
-    if result.pii_result.status != "passed":
+    if result.review_decision == "block" or result.pii_result.status != "passed":
         return document, result
 
     if not has_vision and all(level == "none" for level in config.thresholds.values()):
@@ -54,7 +54,7 @@ def review_image_attachment(
         return document, result
 
     def recognize():
-        if config.provider != "ollama" and current_file_review_policy(SystemSettingService(db), mime) != policy_hash:
+        if config.provider != "ollama" and current_file_review_policy(SystemSettingService(db), mime, owner_id) != policy_hash:
             raise ValueError("图像审核配置已变更，请按当前配置重新审核。")
         return ImageRecognitionService(db).recognize(
             config, image_bytes=content if has_vision else None, mime_type=mime if has_vision else None,

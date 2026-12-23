@@ -15,6 +15,7 @@ export type User = {
 export type Provider = {
   provider: string;
   display_name: string;
+  is_custom?: boolean;
   configured: boolean;
   requires_api_key: boolean;
   masked_api_key: string | null;
@@ -22,7 +23,14 @@ export type Provider = {
   default_model: string;
   models: string[];
   attachment_mime_types_by_model: Record<string, string[]>;
+  attachment_max_bytes?: number;
   updated_at: string | null;
+};
+
+export type ProviderConnectionTest = {
+  success: boolean;
+  message: string;
+  latency_ms: number;
 };
 
 export type Message = {
@@ -44,12 +52,16 @@ export type ChatSession = {
   provider: string;
   model: string;
   attachment_mime_types: string[];
+  attachment_max_bytes?: number;
   created_at: string;
   updated_at: string;
 };
 
+export type AttachmentContext = { size_bytes: number; mime_types: string[] };
+
 export type ChatSessionDetail = ChatSession & {
   messages: Message[];
+  attachment_context?: AttachmentContext;
 };
 
 export type GuardrailEntity = {
@@ -118,6 +130,7 @@ export type ImageRecognitionSettings = {
   configured: boolean;
   config: ImageRecognitionConfig;
   providers: Array<{ provider: ImageRecognitionConfig["provider"]; models: string[] }>;
+  image_input_support?: Partial<Record<ImageRecognitionConfig["provider"], Record<string, boolean>>>;
 };
 export type ImageRecognitionResult = Pick<ImageRecognitionConfig, "mode" | "provider" | "model"> & {
   findings: Array<{ type: ImageFilterCategory; confidence: Uppercase<ImageFilterStrength>; blocked: boolean }>;
@@ -125,6 +138,8 @@ export type ImageRecognitionResult = Pick<ImageRecognitionConfig, "mode" | "prov
 
 export type UploadedFile = {
   id: number;
+  processing_started_at?: string | null;
+  completed_at?: string | null;
   original_filename: string;
   stored_filename: string;
   file_type: string;
@@ -138,6 +153,9 @@ export type UploadedFile = {
   extracted_text: string | null;
   extracted_segments: ExtractedSegment[];
   review_result: {
+    duration_ms?: number | null;
+    total_visual_units?: number;
+    reviewed_visual_units?: number;
     pii_result?: FilePiiResult;
     image_recognition?: ImageRecognitionResult | null;
     review_decision: "allow" | "needs_confirmation" | "block" | "unknown";
@@ -149,7 +167,7 @@ export type UploadedFile = {
     summary: string;
     confidence?: number;
     categories?: string[];
-    hits?: Array<{ category: string; risk_level: string; reason: string; matched_text: string; location: string }>;
+    hits?: Array<{ category: string; risk_level: string; reason: string; matched_text: string; masked_text?: string; location: string }>;
     model?: string;
   } | null;
   review_fingerprint: string | null;
@@ -199,21 +217,39 @@ export type Scanner = {
 };
 
 export type BusinessSensitiveScannerOption = {
-  provider: "ollama" | "qwen" | "openrouter" | "bedrock";
+  provider: "ollama" | "qwen" | "openrouter" | "bedrock" | "enterprise";
   model: string;
   label: string;
   description: string;
 };
 
 export type BusinessSensitiveScannerConfig = {
-  provider: "ollama" | "qwen" | "openrouter" | "bedrock";
+  provider: BusinessSensitiveScannerOption["provider"];
   model: string;
   options: BusinessSensitiveScannerOption[];
+  enterprise?: { base_url: string; has_api_key: boolean; key_encryption_enabled: boolean } | null;
   configured: boolean;
   detail: string;
 };
 
+export type Sensitivity = "low" | "medium" | "high";
+
+export type CustomBusinessRule = {
+  name: string;
+  keywords: string[];
+  enabled: boolean;
+};
+
+export type RulePolicy = {
+  prompt_injection_sensitivity: Sensitivity;
+  disabled_pii_types: string[];
+  disabled_topics: string[];
+  disabled_business_categories?: string[];
+  custom_business_rules?: CustomBusinessRule[];
+};
+
 export type ConsoleScannersResponse = {
+  rule_policy?: RulePolicy;
   pii_config?: PiiConfig | null;
   scanners: Scanner[];
   enabled_scanners: string[];

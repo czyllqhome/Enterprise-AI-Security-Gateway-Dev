@@ -14,13 +14,13 @@ from .openai_client import OpenAIClient
 _CLIENT_CACHE: "OrderedDict[tuple, object]" = OrderedDict()
 _CLIENT_CACHE_LOCK = threading.Lock()
 _CLIENT_CACHE_MAX_SIZE = 32
-_OPENAI_COMPATIBLE_PROVIDERS = {"openai", "qwen", "openrouter"}
+_NATIVE_PROVIDERS = {"bedrock", "ollama"}
 
 
 def get_attachment_capabilities(provider: str) -> dict[str, list[str]]:
     """Only adapters using OpenAIClient support original files via this allowlist."""
     normalized = provider.lower()
-    if normalized not in _OPENAI_COMPATIBLE_PROVIDERS:
+    if normalized in _NATIVE_PROVIDERS:
         return {}
     return get_settings().attachment_capabilities.get(normalized, {})
 
@@ -40,9 +40,10 @@ def _cached_client(key: tuple, factory):
 
 def get_llm_client(provider: str, db: Session | None = None):
     normalized = provider.lower()
-    if normalized in _OPENAI_COMPATIBLE_PROVIDERS:
+    if normalized not in _NATIVE_PROVIDERS:
         if db is None:
             raise ProviderCredentialNotFoundError(f"No database session was provided for provider '{provider}'.")
+        # Only saved custom platforms can reach the OpenAI-compatible adapter.
         credential = ProviderCredentialService(db).require_credential(normalized)
         default_headers = None
         if normalized == "openrouter":

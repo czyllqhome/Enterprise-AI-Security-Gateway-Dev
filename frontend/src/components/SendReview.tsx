@@ -1,12 +1,20 @@
 import { useEffect, useRef } from "react";
 import { ArrowDown, FileCheck2, ShieldAlert, ShieldCheck, X } from "lucide-react";
 import type { BusinessSensitiveFinding, ChatPreview, GuardrailEntity, Provider } from "../api/types";
+import { businessLabels, ruleNames } from "../pages/admin/ruleCoverage";
 import { useDemoAdmin } from "../state/AuthContext";
 
-const entityLabels: Record<string, string> = {
+export const entityLabels: Record<string, string> = {
   ADDRESS: "地址", BANK_CARD: "银行卡", CHINESE_ID: "身份证号", CN_MOBILE_NUMBER: "手机号",
   EMAIL_ADDRESS: "电子邮箱", PERSON: "姓名", PHONE_NUMBER: "电话号码", ACCOUNT_NUMBER: "账号", SECRET: "密钥",
+  IP_ADDRESS: "IP 地址", LOCATION: "位置", CREDIT_CARD: "信用卡", PRIVATE_URL: "私人网址", PRIVATE_DATE: "私人日期",
 };
+export function categoryLabel(category: string) {
+  if (category.startsWith("custom:")) return category.slice(7);
+  const key = category.replace(/^safety:/, "");
+  const names = category.startsWith("safety:") ? ruleNames : businessLabels;
+  return Object.prototype.hasOwnProperty.call(names, key) ? names[key] : key.replace(/_/g, " ");
+}
 const scannerLabels: Record<string, string> = {
   privacy_filter: "OPF Privacy Filter", presidio: "Presidio", pii: "PII",
   custom_regex: "自定义正则", llm_guard: "LLM Guard", llm_guard_secrets: "LLM Guard Secrets",
@@ -49,7 +57,7 @@ export function SendReview({ preview, findings, blocked, model, provider, busy, 
   const reviewing = !!preview || findings.length > 0;
   const entities = preview?.detected_entities ?? [];
   const redacted = !!preview && (preview.has_sensitive_data || preview.sanitized_message !== preview.original_message);
-  const action = !preview ? "确认附件风险" : redacted ? "发送脱敏内容" : "确认继续发送";
+  const action = redacted ? "发送脱敏内容" : "确认继续发送";
   const title = blocked ? "安全策略已阻断" : reviewing ? "发送前检查" : "发送审阅";
   const closeRef = useRef<HTMLButtonElement>(null);
   const content = useRef<HTMLDivElement>(null);
@@ -84,13 +92,12 @@ export function SendReview({ preview, findings, blocked, model, provider, busy, 
         {findings.map((finding, index) => (
           <article className="review-card business-finding" key={index}>
             <h3>{finding.source === "attachment" ? finding.filename || "上传附件" : "聊天内容"} · {riskLabel(finding.result.risk_level)}</h3>
-            <p>{finding.result.summary || "检测到商务敏感内容。"}</p>
+            <p>{finding.source === "attachment" ? "附件含商务敏感内容，请核对原文件。" : finding.result.summary || "检测到商务敏感内容。"}</p>
             {!!finding.result.categories?.length && <ul>{finding.result.categories.map((category, i) =>
-              <li key={i}><strong>{category.name?.replace(/_/g, " ")}</strong>{category.reason && `：${category.reason}`}</li>
+              <li key={i}><strong>{category.name && categoryLabel(category.name)}</strong>{finding.source !== "attachment" && category.reason && `：${category.reason}`}</li>
             )}</ul>}
           </article>
         ))}
-        {!preview && reviewing && !blocked && <p>确认风险后，请在输入区检查原文件能否发送。</p>}
         {preview && <>
           {entities.length > 0 && <>
             <p>识别出 <strong>{entities.length} 处</strong>敏感信息{!blocked && "，请核对替换结果"}。</p>

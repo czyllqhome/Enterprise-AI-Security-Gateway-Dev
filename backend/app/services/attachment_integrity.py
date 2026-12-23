@@ -6,6 +6,7 @@ import zipfile
 
 from ..core.config import get_settings
 from ..schemas.pii import PII_RULES_VERSION, PiiConfig
+from ..schemas.rule_policy import MODERATION_RULES_VERSION, RulePolicy
 from ..schemas.image_recognition import ImageRecognitionConfig
 from .guardrails.presidio_scanner import model_versions
 
@@ -15,7 +16,8 @@ def sha256(content: bytes) -> str:
 
 
 def review_policy_hash(enabled_scanners: list[str], business_config: dict[str, str] | None = None,
-                       pii_config: PiiConfig | None = None, image_config: ImageRecognitionConfig | None = None) -> str:
+                       pii_config: PiiConfig | None = None, image_config: ImageRecognitionConfig | None = None,
+                       rule_policy: RulePolicy | None = None, *, mime_type: str = "") -> str:
     settings = get_settings()
     # Includes model/threshold/cache configuration; only the hash is persisted.
     config = settings.model_dump(mode="json")
@@ -25,6 +27,22 @@ def review_policy_hash(enabled_scanners: list[str], business_config: dict[str, s
     if image_config is not None:
         # Version the visual classifier independently from PDF and Office review.
         relevant["image_recognition_v2"] = image_config.model_dump(mode="json")
+        # Image OCR and transcriptions also run local custom business checks.
+        custom = (rule_policy or RulePolicy()).model_dump(
+            include={"custom_business_rules", "personal_business_rules", "business_revision"}, exclude_defaults=True,
+        )
+        if custom:
+            relevant["image_business_policy"] = custom
+    else:
+        # Invalidate pre-batching Office approvals/checkpoints only. PDF and
+        # image approvals do not depend on Office inventory semantics.
+        if mime_type.startswith("application/vnd.openxmlformats-officedocument."):
+            relevant["office_inventory_version"] = 2
+        if "ban_topics" in enabled_scanners:
+            relevant["moderation_rules_version"] = MODERATION_RULES_VERSION
+        moderation = (rule_policy or RulePolicy()).for_original_file().model_dump(exclude_defaults=True)
+        if moderation:
+            relevant["rule_policy"] = moderation
     pii_config = pii_config or PiiConfig()
     return sha256(json.dumps({"version": 4, "scanners": sorted(set("pii" if s == "privacy_filter" else s for s in enabled_scanners)), "config": relevant,
                               "pii": pii_config.model_dump(), "pii_rules": PII_RULES_VERSION,
@@ -33,10 +51,11 @@ def review_policy_hash(enabled_scanners: list[str], business_config: dict[str, s
                              sort_keys=True, ensure_ascii=True).encode())
 
 
-def current_file_review_policy(settings_service, mime_type: str) -> str:
+def current_file_review_policy(settings_service, mime_type: str, owner_id: int | None = None) -> str:
     image_config = settings_service.get_saved_image_recognition_config() if mime_type.startswith("image/") else None
     return review_policy_hash(settings_service.get_enabled_scanners(), settings_service.get_business_sensitive_config(),
-                              settings_service.get_pii_config(), image_config)
+                              settings_service.get_pii_config(), image_config, settings_service.get_rule_policy(owner_id),
+                              mime_type=mime_type)
 
 
 def verify_mime(filename: str, content: bytes) -> str:

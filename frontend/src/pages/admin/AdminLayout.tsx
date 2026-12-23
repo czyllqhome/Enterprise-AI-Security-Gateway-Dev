@@ -8,7 +8,7 @@ export function AdminLayout() {
       <Link className="sidebar-action" to="/app/chat"><MessagesSquare size={17} />进入聊天</Link>
       <nav className="nav-stack" aria-label="管理平台">
         <h2>监控与审计</h2>
-        <NavLink to="/admin" end><ChartNoAxesCombined />安全驾驶舱</NavLink>
+        <NavLink to="/admin" end><ChartNoAxesCombined />AI 治理总览</NavLink>
         <NavLink to="/admin/token-usage"><Activity />Token 用量</NavLink>
         <NavLink to="/admin/logs"><FileClock />审计日志</NavLink>
         <h2>管理与配置</h2>

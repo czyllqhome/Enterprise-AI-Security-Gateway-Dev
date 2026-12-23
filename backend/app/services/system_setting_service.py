@@ -7,11 +7,13 @@ from sqlalchemy.orm import Session
 from ..core.config import get_settings
 from ..models.system_setting import SystemSetting
 from ..schemas.image_recognition import (
-    IMAGE_PROVIDERS, ImageProviderOption, ImageRecognitionConfig, ImageRecognitionConfigResponse,
+    IMAGE_INPUT_SUPPORT, IMAGE_PROVIDERS, ImageProviderOption, ImageRecognitionConfig, ImageRecognitionConfigResponse,
     ImageRecognitionPlatformConfig,
 )
 from ..schemas.pii import PiiConfig
-from .provider_credential_service import ProviderCredentialService
+from ..schemas.rule_policy import PersonalBusinessRules, RulePolicy, RulePolicySettings, SavedPersonalRules
+from .provider_credential_service import ProviderCredentialService, validate_api_key, validate_base_url
+from .provider_secrets import key_encryption_enabled, protect_api_key, reveal_api_key
 
 INPUT_SCANNER_IDS = (
     "bancode",
@@ -22,7 +24,7 @@ INPUT_SCANNER_IDS = (
     "custom_regex",
 )
 
-BUSINESS_SENSITIVE_PROVIDER_IDS = ("ollama", "qwen", "openrouter", "bedrock")
+BUSINESS_SENSITIVE_PROVIDER_IDS = ("ollama", "qwen", "openrouter", "bedrock", "enterprise")
 LEGACY_QWEN_BUSINESS_SENSITIVE_MODELS = {"deepseek-v4-flash"}
 DEFAULT_QWEN_BUSINESS_SENSITIVE_MODEL = "qwen3.8-flash"
 FILE_REVIEW_STORAGE_PROFILES = ("windows", "linux")
@@ -30,6 +32,7 @@ FILE_REVIEW_STORAGE_PROFILES = ("windows", "linux")
 
 class SystemSettingService:
     PII_CONFIG_KEY = "guardrail.pii_config"
+    RULE_POLICY_KEY = "guardrail.rule_policy"
     IMAGE_RECOGNITION_CONFIG_KEY = "guardrail.image_recognition"
 
     def get_saved_image_recognition_config(self) -> ImageRecognitionConfig | None:
@@ -71,7 +74,9 @@ class SystemSettingService:
             if provider == config.provider:
                 models.append(config.model)
             providers.append(ImageProviderOption(provider=provider, models=list(dict.fromkeys(models))))
-        return ImageRecognitionConfigResponse(configured=saved is not None, config=config, providers=providers)
+        return ImageRecognitionConfigResponse(
+            configured=saved is not None, config=config, providers=providers, image_input_support=IMAGE_INPUT_SUPPORT,
+        )
 
     def get_pii_config(self) -> PiiConfig:
         record = self._get(self.PII_CONFIG_KEY)
@@ -91,6 +96,7 @@ class SystemSettingService:
     SCANNER_STRICT_MODE_KEY = "guardrail.strict_mode"
     BUSINESS_SENSITIVE_PROVIDER_KEY = "business_sensitive.provider"
     BUSINESS_SENSITIVE_MODEL_KEY = "business_sensitive.model"
+    ENTERPRISE_BUSINESS_KEY = "business_sensitive.enterprise"
 
     def __init__(self, db: Session):
         self.db = db
@@ -184,11 +190,51 @@ class SystemSettingService:
         except ValueError:
             return list(INPUT_SCANNER_IDS)
 
-    def set_enabled_scanners(self, scanner_ids: list[str]) -> list[str]:
-        validated = self.validate_enabled_scanners(scanner_ids)
-        self._set(self.ENABLED_SCANNERS_KEY, json.dumps(validated))
+    def personal_rules(self, user_id: int) -> SavedPersonalRules | None:
+        record = self._get(f"guardrail.personal_business.{user_id}")
+        return SavedPersonalRules.model_validate_json(record.value) if record else None
+
+    def save_personal_rules(self, user_id: int, changes: PersonalBusinessRules) -> None:
+        current = self.personal_rules(user_id)
+        if changes.rules == (current.rules if current else ()):
+            return
+        saved = SavedPersonalRules(rules=changes.rules)
+        self._set(f"guardrail.personal_business.{user_id}", saved.model_dump_json())
         self.db.commit()
-        return validated
+
+    def get_rule_policy(self, user_id: int | None = None) -> RulePolicy:
+        record = self._get(self.RULE_POLICY_KEY)
+        policy = RulePolicy.model_validate_json(record.value) if record is not None else RulePolicy()
+        personal = self.personal_rules(user_id) if user_id is not None else None
+        if personal is None:
+            return policy
+        # Personal rules only supplement the centrally managed set. Revisions
+        # remain distinct even after a rule is removed and later added back.
+        return policy.model_copy(update={
+            "personal_business_rules": tuple(
+                rule.model_copy(update={"name": "个人·" + rule.name}) for rule in personal.rules if rule.enabled
+            ),
+            "business_revision": f"{policy.business_revision}:{personal.revision}",
+        })
+
+    def update_scanners(
+        self, scanner_ids: list[str] | None = None, strict_mode: bool | None = None,
+        rule_policy: RulePolicySettings | None = None,
+    ) -> list[str] | None:
+        # Commit the switches and any explicitly changed policy fields together.
+        if scanner_ids is not None:
+            scanner_ids = self.validate_enabled_scanners(scanner_ids)
+            self._set(self.ENABLED_SCANNERS_KEY, json.dumps(scanner_ids))
+        if strict_mode is not None:
+            self._set(self.SCANNER_STRICT_MODE_KEY, json.dumps(strict_mode))
+        if rule_policy is not None and rule_policy.model_fields_set:
+            merged = self.get_rule_policy().updated(rule_policy)
+            self._set(self.RULE_POLICY_KEY, merged.model_dump_json())
+        self.db.commit()
+        return scanner_ids
+
+    def set_enabled_scanners(self, scanner_ids: list[str]) -> list[str]:
+        return self.update_scanners(scanner_ids) or []
 
     def get_scanner_strict_mode(self) -> bool:
         record = self._get(self.SCANNER_STRICT_MODE_KEY)
@@ -197,9 +243,44 @@ class SystemSettingService:
         return record.value.strip().lower() in {"1", "true", "yes", "on"}
 
     def set_scanner_strict_mode(self, enabled: bool) -> bool:
-        self._set(self.SCANNER_STRICT_MODE_KEY, json.dumps(enabled))
-        self.db.commit()
+        self.update_scanners(strict_mode=enabled)
         return enabled
+
+    def _enterprise_business(self) -> dict[str, str]:
+        # Scanner credentials must never become selectable chat providers.
+        saved = self._get(self.ENTERPRISE_BUSINESS_KEY)
+        return json.loads(saved.value) if saved else {}
+
+    def get_enterprise_business_connection(self) -> dict[str, str | bool]:
+        saved = self._enterprise_business()
+        return {
+            "base_url": saved.get("base_url", ""),
+            "has_api_key": bool(saved.get("api_key")),
+            "key_encryption_enabled": key_encryption_enabled(),
+        }
+
+    def get_enterprise_business_key(self, base_url: str) -> str:
+        saved = self._enterprise_business()
+        if not saved.get("api_key"):
+            raise ValueError("请填写企业微调模型的 API 密钥。")
+        if saved["base_url"] != base_url:
+            raise ValueError("修改接口地址后，请重新填写 API 密钥。")
+        return reveal_api_key(saved["api_key"], self.ENTERPRISE_BUSINESS_KEY, base_url)
+
+    def _save_enterprise_business(self, model: str, base_url: str, api_key: str) -> None:
+        if not model or len(model) > 128 or not model.isprintable():
+            raise ValueError("请填写有效的模型 ID，最多 128 个字符。")
+        validate_base_url(base_url)
+        base_url = base_url.rstrip("/")
+        if base_url.endswith("/chat/completions"):
+            raise ValueError("请填写 Base URL，去掉末尾的 /chat/completions。")
+        validate_api_key(api_key)
+        key = api_key or self.get_enterprise_business_key(base_url)
+        self._set(self.ENTERPRISE_BUSINESS_KEY, json.dumps({
+            "model": model,
+            "base_url": base_url,
+            "api_key": protect_api_key(key, self.ENTERPRISE_BUSINESS_KEY, base_url),
+        }))
 
     def get_business_sensitive_config(self) -> dict[str, str]:
         provider_record = self._get(self.BUSINESS_SENSITIVE_PROVIDER_KEY)
@@ -207,6 +288,10 @@ class SystemSettingService:
             provider_record.value if provider_record is not None else self.settings.business_sensitive_provider
         )
 
+        if provider == "enterprise":
+            saved = self._enterprise_business()
+            # Include the destination in attachment review fingerprints, never the credential.
+            return {"provider": provider, "model": saved.get("model", ""), "base_url": saved.get("base_url", "")}
         model_record = self._get(self.BUSINESS_SENSITIVE_MODEL_KEY)
         model = (model_record.value if model_record is not None else "").strip()
         if provider == "qwen" and model in LEGACY_QWEN_BUSINESS_SENSITIVE_MODELS:
@@ -216,13 +301,21 @@ class SystemSettingService:
 
         return {"provider": provider, "model": model}
 
-    def set_business_sensitive_config(self, provider: str, model: str | None = None) -> dict[str, str]:
+    def set_business_sensitive_config(
+        self, provider: str, model: str | None = None, *, base_url: str | None = None, api_key: str | None = None,
+    ) -> dict[str, str]:
         normalized_provider = self._normalize_business_sensitive_provider(provider)
-        normalized_model = (model or "").strip() or self.get_default_business_sensitive_model(normalized_provider)
-        if normalized_provider == "qwen" and normalized_model in LEGACY_QWEN_BUSINESS_SENSITIVE_MODELS:
-            normalized_model = DEFAULT_QWEN_BUSINESS_SENSITIVE_MODEL
+        normalized_model = (model or "").strip()
+        if normalized_provider == "enterprise":
+            self._save_enterprise_business(normalized_model, (base_url or "").strip(), (api_key or "").strip())
+        else:
+            if base_url is not None or api_key is not None:
+                raise ValueError("仅企业自定义微调模型支持在此设置接口地址和密钥。")
+            normalized_model = normalized_model or self.get_default_business_sensitive_model(normalized_provider)
+            if normalized_provider == "qwen" and normalized_model in LEGACY_QWEN_BUSINESS_SENSITIVE_MODELS:
+                normalized_model = DEFAULT_QWEN_BUSINESS_SENSITIVE_MODEL
+            self._set(self.BUSINESS_SENSITIVE_MODEL_KEY, normalized_model)
         self._set(self.BUSINESS_SENSITIVE_PROVIDER_KEY, normalized_provider)
-        self._set(self.BUSINESS_SENSITIVE_MODEL_KEY, normalized_model)
         self.db.commit()
         return {"provider": normalized_provider, "model": normalized_model}
 
@@ -252,10 +345,18 @@ class SystemSettingService:
                 "label": "AWS Bedrock",
                 "description": "Amazon Bedrock Converse API scanner runtime.",
             },
+            {
+                "provider": "enterprise",
+                "model": self.get_default_business_sensitive_model("enterprise"),
+                "label": "企业自定义微调模型",
+                "description": "OpenAI 兼容的企业商务审核接口。",
+            },
         ]
 
     def get_default_business_sensitive_model(self, provider: str) -> str:
         normalized_provider = self._normalize_business_sensitive_provider(provider)
+        if normalized_provider == "enterprise":
+            return self._enterprise_business().get("model", "")
         if normalized_provider == "qwen":
             configured_model = self.settings.business_sensitive_qwen_model.strip()
             if not configured_model or configured_model in LEGACY_QWEN_BUSINESS_SENSITIVE_MODELS:

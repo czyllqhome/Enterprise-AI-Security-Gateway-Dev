@@ -37,10 +37,12 @@ class FileReviewHit(BaseModel):
     risk_level: str
     reason: str = ""
     matched_text: str = ""
+    masked_text: str = ""
     location: str = ""
 
 
 class FileReviewResult(BaseModel):
+    duration_ms: float | None = None
     pii_result: FilePiiResult = Field(default_factory=FilePiiResult)
     image_recognition: ImageRecognitionResult | None = None
     # Legacy records have no proof of complete review and must be re-reviewed.

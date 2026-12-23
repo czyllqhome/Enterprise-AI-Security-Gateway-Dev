@@ -7,6 +7,11 @@ from .guardrail import GuardrailEntity
 from ..services.guardrails.business_sensitive_scanner import BusinessSensitiveResult
 
 
+class AttachmentContext(BaseModel):
+    size_bytes: int = 0
+    mime_types: list[str] = Field(default_factory=list)
+
+
 class MessageAttachmentResponse(BaseModel):
     file_id: int
     filename: str
@@ -85,6 +90,7 @@ class ChatConfirmRequest(BaseModel):
 
 
 class AssistantReplyResponse(BaseModel):
+    attachment_context: AttachmentContext = Field(default_factory=AttachmentContext)
     session_id: int
     session_title: str
     user_message: MessageResponse

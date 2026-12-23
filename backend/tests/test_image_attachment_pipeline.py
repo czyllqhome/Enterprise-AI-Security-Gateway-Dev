@@ -7,6 +7,7 @@ from sqlalchemy.orm import sessionmaker
 from app.schemas.file_review import FileReviewResult, FileStorageSettingsUpdateRequest
 from app.schemas.guardrail import GuardrailScanResult
 from app.schemas.image_recognition import IMAGE_CATEGORIES, ImageRecognitionConfig
+from app.schemas.rule_policy import RulePolicySettings
 from app.services.attachment_access_service import AttachmentAccessError, AttachmentAccessService
 from app.services.file_ocr_service import FileOCRService
 from app.services.file_review_service import FileReviewService, UploadedFilePayload
@@ -228,4 +229,23 @@ def test_saved_image_settings_leave_pdf_on_existing_review_path(service, review_
     assert review.review_decision == "allow"
     assert review.image_recognition is None
     legacy.review.assert_called_once()
+    recognize.assert_not_called()
+
+
+def test_keyword_change_invalidates_image_and_blocks_before_remote_review(service, review_file, db_session, ocr, recognize):
+    configure(service, "both", provider="openai")
+    approved = review_file()
+    access = AttachmentAccessService(db_session)
+    assert access.read_approved(approved.id, "alice")
+    service.setting_service.update_scanners(rule_policy=RulePolicySettings(custom_business_rules=[
+        {"name": "内部代号", "keywords": ["星舟蓝图"]},
+    ]))
+    with pytest.raises(AttachmentAccessError):
+        access.read_approved(approved.id, "alice")
+    recognize.reset_mock()
+    ocr.return_value = "星舟蓝图"
+    result = review_file().review_result
+    assert result.review_decision == "block"
+    assert result.hits[0].location == "Image OCR" and result.hits[0].masked_text == "星***图"
+    assert result.duration_ms is not None
     recognize.assert_not_called()

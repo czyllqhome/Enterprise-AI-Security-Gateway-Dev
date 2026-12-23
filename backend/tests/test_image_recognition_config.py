@@ -74,6 +74,24 @@ def test_image_config_requires_admin_and_preserves_legacy_until_explicit_save(cl
     assert settings.get_image_recognition_config().model_dump() == updated
 
 
+def test_bailian_image_capability_is_mode_specific_and_custom_models_remain_allowed(client, db_session):
+    create_user(db_session, "admin", role="admin")
+    admin = auth_headers("admin")
+    config = ImageRecognitionConfig(provider="qwen", mode="both", model="qwen3.8-flash").model_dump()
+    saved = client.put(PATH, headers=admin, json=config)
+    assert saved.status_code == 200
+    capabilities = saved.json()["image_input_support"]["qwen"]
+    assert capabilities["qwen3.8-flash"] is True
+    for model in ("deepseek-v4-flash", "deepseek-v4-pro"):
+        assert capabilities[model] is False
+        for mode in ("both", "multimodal"):
+            rejected = client.put(PATH, headers=admin, json={**config, "mode": mode, "model": model})
+            assert rejected.status_code == 422 and "仅支持文本" in rejected.text
+    assert SystemSettingService(db_session).get_image_recognition_config().model == "qwen3.8-flash"
+    assert client.put(PATH, headers=admin, json={**config, "mode": "ocr", "model": "deepseek-v4-pro"}).status_code == 200
+    assert client.put(PATH, headers=admin, json={**config, "model": "custom-vision"}).status_code == 200
+
+
 def test_admin_can_restore_the_original_image_review_without_changing_other_settings(client, db_session):
     create_user(db_session, "admin", role="admin")
     create_user(db_session, "alice")

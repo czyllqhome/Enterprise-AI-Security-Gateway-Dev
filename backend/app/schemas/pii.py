@@ -3,7 +3,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 
-PII_RULES_VERSION = "pii-v3"
+PII_RULES_VERSION = "pii-v4"
 
 
 class PiiConfigUpdate(BaseModel):

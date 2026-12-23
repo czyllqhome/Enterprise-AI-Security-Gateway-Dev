@@ -2,12 +2,22 @@ from __future__ import annotations
 
 import logging
 import tarfile
+from threading import local
 from pathlib import Path
 
 from ..core.config import get_settings
 from ..core.local_model_device import resolve_local_model_device
 
 logger = logging.getLogger(__name__)
+_worker = local()
+
+
+def worker_ocr() -> "FileOCRService":
+    """Reuse one Paddle engine per worker thread, never share a predictor across threads."""
+    service = getattr(_worker, "service", None)
+    if service is None or service.settings is not get_settings() or service._load_error is not None:
+        _worker.service = service = FileOCRService()
+    return service
 
 
 class FileOCRService:

@@ -1,6 +1,7 @@
 """Local-only Presidio adapter. Models are installed before the API starts."""
 import re
 import threading
+from functools import lru_cache
 from importlib.metadata import PackageNotFoundError, version
 
 from ...schemas.pii import PiiConfig
@@ -10,7 +11,8 @@ MODELS = {"en": "en_core_web_sm", "zh": "zh_core_web_sm"}
 ENTITIES = ["PERSON", "LOCATION", "EMAIL_ADDRESS", "PHONE_NUMBER", "CREDIT_CARD", "IP_ADDRESS"]
 
 
-def model_versions() -> dict[str, str]:
+@lru_cache(maxsize=1)
+def _installed_versions() -> dict[str, str]:
     result = {}
     for name in ["presidio-analyzer", *MODELS.values()]:
         try:
@@ -18,6 +20,12 @@ def model_versions() -> dict[str, str]:
         except PackageNotFoundError:
             result[name] = "unavailable"
     return result
+
+
+def model_versions() -> dict[str, str]:
+    # Models are installed before startup. Avoid repeated distribution lookups
+    # for every single row of a spreadsheet.
+    return _installed_versions().copy()
 
 
 def text_windows(text: str, size: int = 2000, overlap: int = 128):
@@ -95,6 +103,11 @@ class PresidioScanner:
                         if hit.entity_type in {"PERSON", "LOCATION"} and (
                             (language == "zh" and not has_chinese) or (language == "en" and has_chinese)
                         ):
+                            continue
+                        # Generic wayfinding nouns alone name no physical address.
+                        # Do not discard a larger span containing any place name.
+                        if (hit.entity_type == "LOCATION" and text[start:end] in {"入口处", "出口处", "出入口处"}
+                                and text[:start].endswith(("请在", "请到", "请前往"))):
                             continue
                         kind = "BANK_CARD" if hit.entity_type == "CREDIT_CARD" else hit.entity_type
                         key = (start, end, kind)

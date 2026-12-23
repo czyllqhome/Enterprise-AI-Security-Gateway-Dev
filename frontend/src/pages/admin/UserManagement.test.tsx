@@ -132,7 +132,7 @@ describe("User management logs", () => {
     fireEvent.click(screen.getByRole("button", { name: "刷新" }));
     await waitFor(() => expect(api.mock.calls.length).toBe(calls + 1));
     fireEvent.click(screen.getByRole("button", { name: "Prompt 日志" }));
-    await screen.findByPlaceholderText("按用户、脱敏内容或实体类型过滤");
+    await screen.findByRole("searchbox", { name: "搜索 Prompt 日志" });
   });
 
   it("shows load errors and supports retry", async () => {

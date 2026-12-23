@@ -2,11 +2,11 @@ from sqlalchemy import desc, func, select
 from sqlalchemy.orm import Session
 
 from ..core.config import get_settings
-from ..models.chat_message import ChatMessage
 from ..models.chat_session import ChatSession
 from ..schemas.messages import MessageResponse
 from ..schemas.sessions import SessionDetail
-from .provider_credential_service import ProviderCredentialService
+from .chat_context import active_history, attachment_context, recent_messages
+from .provider_credential_service import ProviderCredentialService, UnsupportedProviderError
 
 
 class SessionNotFoundError(Exception):
@@ -34,6 +34,8 @@ class SessionService:
         else:
             provider_details = self.provider_service.get_provider(provider_name)
             selected_model = (model or "").strip() or provider_details.default_model
+            if provider_details.is_custom and selected_model not in provider_details.models:
+                raise UnsupportedProviderError("该模型不在平台的可用模型列表中。")
         normalized_username = (username or "").strip() or "Guest"
         normalized_title = (title or "").strip() or self._generate_default_title(normalized_username)
         session = ChatSession(
@@ -65,14 +67,8 @@ class SessionService:
 
     def get_session_detail(self, session_id: int, username: str | None = None) -> SessionDetail:
         session = self.get_session(session_id, username=username)
-        newest_messages = list(
-            self.db.scalars(
-                select(ChatMessage)
-                .where(ChatMessage.session_id == session_id)
-                .order_by(ChatMessage.created_at.desc(), ChatMessage.id.desc())
-                .limit(max(self.settings.session_detail_message_limit, 1))
-            ).all()
-        )
+        display_limit = max(self.settings.session_detail_message_limit, 1)
+        newest_messages = recent_messages(self.db, session_id, max(display_limit, self.settings.chat_context_max_messages))
         return SessionDetail(
             id=session.id,
             title=session.title,
@@ -81,7 +77,8 @@ class SessionService:
             model=session.model,
             created_at=session.created_at,
             updated_at=session.updated_at,
-            messages=[MessageResponse.model_validate(item) for item in reversed(newest_messages)],
+            messages=[MessageResponse.model_validate(item) for item in reversed(newest_messages[:display_limit])],
+            attachment_context=attachment_context(self.db, active_history(newest_messages, self.settings)),
         )
 
     def delete_session(self, session_id: int, username: str | None = None) -> None:

@@ -1,6 +1,8 @@
 from datetime import UTC, datetime, timedelta, timezone
 import json
+import logging
 import re
+import time
 from typing import Any
 from uuid import uuid4
 
@@ -16,19 +18,25 @@ from ..core.auth import is_admin
 from ..core.config import get_settings
 from ..core.scan_proof import ScanProofError, canonical_json_digest, create_scan_proof, decode_scan_proof
 from ..schemas.guardrail import GuardrailEntity
+from ..schemas.rule_policy import MODERATION_RULES_VERSION
 from ..schemas.messages import (
     AssistantReplyResponse, BusinessSensitiveFinding, ChatConfirmRequest, ChatPreviewRequest, ChatPreviewResponse,
 )
 from .guardrails.business_sensitive_scanner import BusinessSensitiveCategory, BusinessSensitiveResult
-from .guardrails.llm_guard_service import get_guardrail_service
+from .guardrails.llm_guard_service import GuardrailUnavailableError, get_guardrail_service
 from .llm.openai_client import LLMProviderError
 from .llm.provider_factory import get_llm_client
 from .log_service import LogService
+from .provider_credential_service import ProviderCredentialNotFoundError
 from .scan_event_service import ScanEventService
-from .session_service import SessionService
+from .session_service import SessionNotFoundError, SessionService
+from .chat_context import SYSTEM_PLACEHOLDER_INSTRUCTION, active_history, attachment_context, recent_messages
 from .system_setting_service import SystemSettingService
 from .attachment_access_service import AttachmentAccessService, AttachmentAccessError
 from .attachment_integrity import sha256
+
+
+logger = logging.getLogger(__name__)
 
 
 class GuardrailViolationError(Exception):
@@ -39,14 +47,11 @@ class ScanConfirmationError(GuardrailViolationError):
     pass
 
 
-class ChatService:
-    SYSTEM_PLACEHOLDER_INSTRUCTION = (
-        "You are assisting with a privacy-preserving chat. "
-        "If the conversation contains placeholders like [REDACTED_EMAIL_ADDRESS_1], "
-        "you must preserve them exactly when referring to those values. "
-        "Do not translate, paraphrase, summarize, or replace those placeholders with labels like [hidden] or [MASKED]."
-    )
+class PromptScanError(RuntimeError):
+    pass
 
+
+class ChatService:
     def __init__(self, db: Session):
         self.db = db
         self.settings = get_settings()
@@ -97,6 +102,8 @@ class ChatService:
         enabled_scanners = self.setting_service.get_enabled_scanners()
         strict_mode = self.setting_service.get_scanner_strict_mode()
         pii_config = self.setting_service.get_pii_config()
+        user_id = self.db.scalar(select(User.id).where(User.username == username))
+        rule_policy = self.setting_service.get_rule_policy(user_id)
         message = payload.message.strip()
         if not message:
             raise GuardrailViolationError("A user prompt is required.")
@@ -122,20 +129,49 @@ class ChatService:
         scanner_config_hash = self.guardrail_service.get_config_fingerprint(
             enabled_scanners,
             pii_config=pii_config,
+            rule_policy=rule_policy,
             business_runtime=business_runtime,
             business_runtime_unavailable=business_runtime_unavailable,
             strict_mode=strict_mode,
         )
         self.db.commit()
-        scan = self.guardrail_service.scan_text(
-            message,
-            reserved_placeholders=reserved,
-            pii_config=pii_config,
-            enabled_scanners=enabled_scanners,
-            business_runtime=business_runtime,
-            business_runtime_unavailable=business_runtime_unavailable,
-            strict_mode=strict_mode,
-        )
+        started = time.perf_counter()
+        try:
+            scan = self.guardrail_service.scan_text(
+                message,
+                reserved_placeholders=reserved,
+                pii_config=pii_config,
+                rule_policy=rule_policy,
+                enabled_scanners=enabled_scanners,
+                business_runtime=business_runtime,
+                business_runtime_unavailable=business_runtime_unavailable,
+                strict_mode=strict_mode,
+            )
+        except Exception as exc:
+            # A failed scan has no trustworthy sanitized text or findings. Commit
+            # both audit rows before propagating the original HTTP error.
+            failure = exc if isinstance(exc, GuardrailUnavailableError) else None
+            try:
+                self.log_service.create_scan_failure(
+                    session_id=session_id, username=username, provider=session_provider, model=session_model,
+                    duration_ms=round((time.perf_counter() - started) * 1000, 3),
+                    degraded_scanners=failure.degraded_scanners if failure else [],
+                    scanner_timings=failure.scanner_timings if failure else {},
+                )
+                self.db.commit()
+            except Exception:
+                self.db.rollback()
+                logger.error("Could not persist the failed prompt scan audit.")
+            if failure:
+                raise
+            # Scanner exceptions may echo the prompt. Keep existing response
+            # codes without passing their messages to the client or ASGI log.
+            safe_detail = "安全检测未完成，已阻止发送。请稍后重试。"
+            if isinstance(exc, (GuardrailViolationError, LLMProviderError, ProviderCredentialNotFoundError, ValueError)):
+                raise GuardrailViolationError(safe_detail) from None
+            if isinstance(exc, SessionNotFoundError):
+                raise SessionNotFoundError(safe_detail) from None
+            raise PromptScanError(safe_detail) from None
         findings = ([BusinessSensitiveFinding(source="prompt", result=scan.business_sensitive_result)]
                     if scan.business_sensitive_result.contains_business_sensitive else [])
         if attachment_finding is not None:
@@ -202,10 +238,9 @@ class ChatService:
         event.proof_expires_at = datetime.fromtimestamp(proof_expires_at, UTC)
         snapshot = None
         if status != "blocked":
-            user = self.db.scalar(select(User).where(User.username == username))
             snapshot = ChatSendSnapshot(
-                id=str(uuid4()), user_id=user.id, session_id=session_id, scan_event_id=event.id,
-                provider=session_provider, model=session_model, policy_hash=self._send_policy_hash(session_id),
+                id=str(uuid4()), user_id=user_id, session_id=session_id, scan_event_id=event.id,
+                provider=session_provider, model=session_model, policy_hash=self._send_policy_hash(session_id, user_id),
                 prompt_hash=sha256(message.encode()), sanitized_prompt=scan.sanitized_text,
                 attachments_json=attachment_bindings,
                 expires_at=datetime.now(timezone.utc) + timedelta(minutes=15), state="ready",
@@ -290,6 +325,7 @@ class ChatService:
             raise ScanConfirmationError("A valid server preview is required before sending.")
         if snapshot.state == "completed":
             return {"completed_response": AssistantReplyResponse(
+                attachment_context=attachment_context(self.db, self._active_history(session.id)),
                 session_id=session.id,
                 session_title=session.title,
                 user_message=self.db.get(ChatMessage, snapshot.user_message_id),
@@ -299,7 +335,7 @@ class ChatService:
             raise ScanConfirmationError("This send is already running or has an uncertain result; do not resend.")
         expires = snapshot.expires_at.replace(tzinfo=UTC) if snapshot.expires_at.tzinfo is None else snapshot.expires_at
         if (expires <= datetime.now(UTC) or snapshot.provider != session.provider
-                or snapshot.model != session.model or snapshot.policy_hash != self._send_policy_hash(session.id)):
+                or snapshot.model != session.model or snapshot.policy_hash != self._send_policy_hash(session.id, user.id)):
             raise ScanConfirmationError("Preview expired or configuration/history changed; preview again.")
         original_message = payload.original_message.strip()
         if (sha256(original_message.encode()) != snapshot.prompt_hash
@@ -317,6 +353,7 @@ class ChatService:
         strict_mode = self.setting_service.get_scanner_strict_mode()
         event = self._validate_confirmation(
             payload,
+            snapshot=snapshot,
             username=username,
             original_message=original_message,
             enabled_scanners=enabled_scanners,
@@ -424,6 +461,7 @@ class ChatService:
         self.db.refresh(session)
 
         return AssistantReplyResponse(
+            attachment_context=attachment_context(self.db, self._active_history(session.id)),
             session_id=session.id,
             session_title=prepared["session_title"],
             user_message=user_message,
@@ -434,6 +472,7 @@ class ChatService:
         self,
         payload: ChatConfirmRequest,
         *,
+        snapshot: ChatSendSnapshot,
         username: str,
         original_message: str,
         enabled_scanners: list[str],
@@ -448,13 +487,14 @@ class ChatService:
             username=username,
             lock=True,
         )
-        if event is None or event.id != self.db.get(ChatSendSnapshot, payload.snapshot_id).scan_event_id:
+        if event is None or event.id != snapshot.scan_event_id:
             raise ScanConfirmationError("Scan event was not found for this user, session, and snapshot.")
         if event.status not in {"clean", "needs_confirmation"} or event.consumed_at is not None:
             raise ScanConfirmationError("Scan event has already been consumed or cannot be confirmed.")
         scanner_config_hash = self.guardrail_service.get_config_fingerprint(
             enabled_scanners,
             db=self.db,
+            rule_policy=self.setting_service.get_rule_policy(snapshot.user_id),
             strict_mode=strict_mode,
         )
         input_digest = self._scan_payload_digest(
@@ -552,13 +592,15 @@ class ChatService:
             source="attachment", file_id=record.id, filename=record.original_filename, result=result,
         )
 
-    def _send_policy_hash(self, session_id: int) -> str:
+    def _send_policy_hash(self, session_id: int, user_id: int) -> str:
         history = self.db.scalars(select(ChatMessage).where(ChatMessage.session_id == session_id)
                                   .order_by(ChatMessage.id)).all()
         data = {
             "settings": get_settings().model_dump(mode="json"),
             "scanners": self.setting_service.get_enabled_scanners(),
             "pii": self.setting_service.get_pii_config().model_dump(),
+            "rule_policy": self.setting_service.get_rule_policy(user_id).model_dump(),
+            "moderation_rules_version": MODERATION_RULES_VERSION,
             "history": [(m.id, m.used_content) for m in history],
             "endpoints": [(p.provider, p.base_url, p.api_key, p.updated_at)
                           for p in self.db.scalars(select(ProviderCredential).order_by(ProviderCredential.id))],
@@ -580,27 +622,15 @@ class ChatService:
         except json.JSONDecodeError:
             return None
 
-    def _build_llm_context(self, session_id: int, username: str | None = None) -> tuple[list[dict], list[dict]]:
+    def _active_history(self, session_id: int) -> list[ChatMessage]:
         settings = getattr(self, "settings", get_settings())
+        return active_history(recent_messages(self.db, session_id, settings.chat_context_max_messages), settings)
+
+    def _build_llm_context(self, session_id: int, username: str | None = None) -> tuple[list[dict], list[dict]]:
         if username is None:
             username = self.session_service.get_session(session_id).created_by
-        stmt = (select(ChatMessage).where(ChatMessage.session_id == session_id)
-                .order_by(ChatMessage.created_at.desc(), ChatMessage.id.desc())
-                .limit(max(settings.chat_context_max_messages, 1)))
-        newest_first = list(self.db.scalars(stmt).all())
-        remaining_tokens = max(
-            settings.chat_context_token_budget - self._estimate_tokens(self.SYSTEM_PLACEHOLDER_INSTRUCTION),
-            1,
-        )
-        selected_newest_first = []
-        for message in newest_first:
-            cost = self._estimate_tokens(message.used_content or "")
-            if selected_newest_first and cost > remaining_tokens:
-                break
-            selected_newest_first.append(message)
-            remaining_tokens = max(remaining_tokens - cost, 0)
-        messages = list(reversed(selected_newest_first))
-        prepared = [{"role": "system", "content": self.SYSTEM_PLACEHOLDER_INSTRUCTION}]
+        messages = self._active_history(session_id)
+        prepared = [{"role": "system", "content": SYSTEM_PLACEHOLDER_INSTRUCTION}]
         entities: list[dict] = []
         seen_placeholders: set[str] = set()
         for message in messages:
@@ -624,9 +654,6 @@ class ChatService:
                         seen_placeholders.add(replacement)
                         entities.append(entity)
         return prepared, entities
-
-    def _estimate_tokens(self, text: str) -> int:
-        return max((len((text or "").encode("utf-8")) + 2) // 3, 1)
 
     def _deanonymize_assistant_reply(self, session_id: int, assistant_reply: str) -> str:
         session_entities = self._collect_session_entities(session_id)

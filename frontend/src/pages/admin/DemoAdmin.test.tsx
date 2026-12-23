@@ -17,7 +17,7 @@ afterEach(cleanup);
 function renderDemo(page: ReactElement, responses: Record<string, unknown>) {
   api.mockImplementation(async (path) => {
     if (path === "/api/auth/me") return { id: 8, role: "admin_demo" };
-    if (path === "/api/console/scanners/pii" || path === "/api/console/scanners/business-sensitive") return responses["/api/console/scanners"];
+    if (path === "/api/console/scanners/business-sensitive") return responses["/api/console/scanners"];
     if (!(path in responses)) throw new Error("Unexpected API path " + path);
     return responses[path];
   });
@@ -46,7 +46,8 @@ it("edits credentials and endpoints without viewing or submitting a model", asyn
   expect(screen.queryByLabelText("模型列表")).toBeNull();
   expect(screen.getByText(/自动使用平台默认模型/)).toBeTruthy();
   expect(container.innerHTML).not.toContain("private-");
-  fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
+  expect(screen.queryByRole("button", { name: "添加第三方平台" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "清除密钥" }));
   expect(screen.getByRole("dialog", { name: "清除现有密钥" })).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "取消" }));
   fireEvent.click(screen.getByRole("button", { name: /OpenRouter/ }));
@@ -85,10 +86,13 @@ const thresholds = { BUSINESS: "high", HATE: "low", INSULTS: "none", SEXUAL: "hi
 const rules = {
   "/api/console/scanners": {
     strict_mode: true, scanners: [rule], enabled_scanners: ["pii"],
+    rule_policy: { disabled_pii_types: [], disabled_topics: [], prompt_injection_sensitivity: "medium" },
     pii_config: { engine: "presidio", available: true, threshold: 0.65, models: { "private-pii": "x" } },
     business_sensitive_config: {
       provider: "bedrock", configured: true, model: "private-model", detail: "private-status",
-      options: [{ provider: "bedrock", model: "", label: "AWS Bedrock" }, { provider: "openrouter", model: "", label: "OpenRouter" }],
+      options: [{ provider: "bedrock", model: "", label: "AWS Bedrock" }, { provider: "openrouter", model: "", label: "OpenRouter" },
+        { provider: "enterprise", model: "private-model", label: "企业自定义微调模型" }],
+      enterprise: { base_url: "https://private-host.example", has_api_key: true, key_encryption_enabled: true },
     },
   },
   "/api/console/scanners/image-recognition": {
@@ -97,13 +101,16 @@ const rules = {
   },
 };
 
-it("changes rules, PII and business platforms without exposing any model settings", async () => {
+it("keeps rule switches and business platforms editable but hides the PII configuration even with an older API", async () => {
   const { container } = renderDemo(<ScannersPage />, rules);
-  await screen.findByText("识别平台：Microsoft");
-  expect(screen.getByText("识别平台：AWS Bedrock")).toBeTruthy();
+  await screen.findByText("识别平台：AWS Bedrock");
+  expect(screen.queryByText("PII 识别方案")).toBeNull();
+  expect(screen.queryByLabelText("PII 识别平台")).toBeNull();
+  expect(screen.queryByText("保存 PII 方案")).toBeNull();
+  expect(screen.getByLabelText("电话号码")).toBeTruthy();
   expect(screen.getAllByText(/自动使用平台默认模型/)).toHaveLength(2);
   expect(within(screen.getByLabelText("提供商")).getAllByRole("option").map((o) => o.textContent)).toEqual(["AWS Bedrock", "OpenRouter"]);
-  expect(container.innerHTML).not.toMatch(/private-|扫描器|Privacy Filter|spaCy/);
+  expect(container.innerHTML).not.toMatch(/private-|扫描器|Privacy Filter|spaCy|Microsoft|置信度阈值/);
   expect(screen.queryByLabelText("模型")).toBeNull();
   fireEvent.click(screen.getByLabelText("严格模式"));
   await screen.findByText("严格模式已关闭。");
@@ -115,14 +122,7 @@ it("changes rules, PII and business platforms without exposing any model setting
   expect(api).toHaveBeenCalledWith("/api/console/scanners", {
     method: "PUT", body: JSON.stringify({ enabled_scanners: [], strict_mode: true }),
   });
-  const pii = screen.getByLabelText("PII 识别平台");
-  expect(within(pii).getAllByRole("option").map((o) => o.textContent)).toEqual(["Microsoft", "OpenAI"]);
-  fireEvent.change(pii, { target: { value: "privacy_filter" } });
-  fireEvent.click(screen.getByRole("button", { name: "保存 PII 方案" }));
-  await screen.findByText(/PII 方案已更新/);
-  expect(api).toHaveBeenCalledWith("/api/console/scanners/pii", {
-    method: "PUT", body: JSON.stringify({ engine: "privacy_filter", threshold: 0.65 }),
-  });
+  expect(screen.queryByText("PII 识别方案")).toBeNull();
   fireEvent.change(screen.getByLabelText("提供商"), { target: { value: "openrouter" } });
   fireEvent.click(screen.getByRole("button", { name: "保存平台" }));
   await screen.findByText("商务敏感内容识别平台已更新。");
@@ -162,7 +162,9 @@ it("hides rule internals but retains incident contents on the dashboard and in d
       incidents: [{ channel: "file", severity: "high", status: "failed", title: "File review: private-file", summary: "private-text", actor: "Ada" }],
     },
   });
-  fireEvent.click(await screen.findByRole("button", { name: /PII · OpenAI/ }));
+  fireEvent.click(await screen.findByRole("button", { name: /个人身份信息/ }));
+  expect(screen.getByText("个人信息过滤类别")).toBeTruthy();
+  expect(screen.queryByText(/PII · OpenAI/)).toBeNull();
   expect(screen.getByText("服务可用")).toBeTruthy();
   expect(container.innerHTML).not.toMatch(/private-engine|private-detail|扫描器/);
   expect(screen.getByText("文件审核 · private-file")).toBeTruthy();

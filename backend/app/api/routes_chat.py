@@ -9,11 +9,13 @@ from ..core.auth import get_current_user, is_demo_admin
 from ..core.db import get_db
 from ..models.user import User
 from ..schemas.messages import AssistantReplyResponse, ChatConfirmRequest, ChatPreviewRequest, ChatPreviewResponse
-from ..services.chat_service import ChatService, GuardrailViolationError, ScanConfirmationError
+from ..schemas.rule_policy import PersonalBusinessRules
+from ..services.chat_service import ChatService, GuardrailViolationError, PromptScanError, ScanConfirmationError
 from ..services.guardrails.llm_guard_service import GuardrailUnavailableError
 from ..services.llm.openai_client import LLMProviderError
 from ..services.provider_credential_service import ProviderCredentialNotFoundError
 from ..services.session_service import SessionNotFoundError
+from ..services.system_setting_service import SystemSettingService
 
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
@@ -23,6 +25,23 @@ _PROVIDER_ERROR = "当前平台未能处理请求，请检查附件支持情况�
 def _provider_error(user: User, exc: Exception) -> str:
     # Provider exceptions can include the model identifier and endpoint URL.
     return _PROVIDER_ERROR if is_demo_admin(user) else str(exc)
+
+
+@router.get("/business-rules", response_model=PersonalBusinessRules)
+def get_personal_rules(response: Response, current_user: User = Depends(get_current_user),
+                       db: Session = Depends(get_db)) -> PersonalBusinessRules:
+    response.headers["Cache-Control"] = "no-store"
+    settings = SystemSettingService(db).personal_rules(current_user.id)
+    return PersonalBusinessRules(rules=settings.rules if settings else ())
+
+
+@router.put("/business-rules", response_model=PersonalBusinessRules)
+def update_personal_rules(payload: PersonalBusinessRules, response: Response,
+                          current_user: User = Depends(get_current_user),
+                          db: Session = Depends(get_db)) -> PersonalBusinessRules:
+    response.headers["Cache-Control"] = "no-store"
+    SystemSettingService(db).save_personal_rules(current_user.id, payload)
+    return payload
 
 
 @router.post("/preview", response_model=ChatPreviewResponse)
@@ -60,6 +79,8 @@ def preview_message(
             detail="必要的检测规则暂不可用，请稍后重试。" if is_demo_admin(current_user) else str(exc),
             headers={"Retry-After": "3"},
         ) from exc
+    except PromptScanError as exc:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail=str(exc)) from None
 
 
 @router.post("/confirm", response_model=AssistantReplyResponse, status_code=status.HTTP_201_CREATED)

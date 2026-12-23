@@ -87,11 +87,12 @@ def list_uploaded_files(
 @router.get("/files/{file_id}", response_model=UploadedFileResponse)
 def get_uploaded_file(
     file_id: int,
+    compact: bool = False,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> UploadedFileResponse:
     try:
-        file = FileReviewService(db).get_file(file_id, current_user=current_user)
+        file = FileReviewService(db).get_file(file_id, current_user=current_user, compact=compact)
         return _file_for_user(file, current_user)
     except UploadedFileNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
@@ -100,6 +101,7 @@ def get_uploaded_file(
 @router.post("/files/upload", response_model=UploadedFileResponse, status_code=status.HTTP_201_CREATED)
 def upload_file_for_review(
     file: UploadFile = File(...),
+    compact: bool = False,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> UploadedFileResponse:
@@ -110,10 +112,20 @@ def upload_file_for_review(
             stream=file.file,
             content_type=file.content_type or "application/octet-stream",
             username=current_user.username,
+            compact=compact,
         )
         return _file_for_user(result, current_user)
     except FileReviewValidationError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+
+@router.get("/files/{file_id}/progress")
+def file_progress(file_id: int, current_user: User = Depends(get_current_user),
+                  db: Session = Depends(get_db)) -> dict[str, str]:
+    try:
+        return FileReviewService(db).get_progress(file_id, current_user=current_user)
+    except UploadedFileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @router.get("/files/{file_id}/status", response_model=FileReviewStatusResponse)
@@ -132,9 +144,9 @@ def file_status(file_id: int, current_user: User = Depends(get_current_user), db
 
 
 @router.post("/files/{file_id}/retry", response_model=UploadedFileResponse)
-def retry_file(file_id: int, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def retry_file(file_id: int, compact: bool = False, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     try:
-        file = FileReviewService(db).retry_review(file_id, current_user=current_user)
+        file = FileReviewService(db).retry_review(file_id, current_user=current_user, compact=compact)
         return _file_for_user(file, current_user)
     except UploadedFileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc

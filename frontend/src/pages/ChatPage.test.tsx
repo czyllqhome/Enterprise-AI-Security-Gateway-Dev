@@ -100,10 +100,48 @@ function uploadFile(review: UploadedFile["review_result"], id = 2, name = "conta
   });
   const file = new File(["test"], name, { type: mime });
   fireEvent.change(document.querySelector('input[type="file"]')!, { target: { files: [file] } });
-  expect(api).toHaveBeenCalledWith("/api/file-review/files/upload", { method: "POST", body: expect.any(FormData) });
+  expect(api).toHaveBeenCalledWith("/api/file-review/files/upload?compact=true", { method: "POST", body: expect.any(FormData) });
 }
 
 const otherSession = { ...session, id: 13, title: "新项目讨论" };
+
+it("keeps old conversations readable and asks for a replacement when a custom platform is removed", async () => {
+  const original = api.getMockImplementation()!;
+  api.mockImplementation(async (path, options) => {
+    if (path === "/api/sessions/12") return { ...session, provider: "retired", model: "old", messages: [] };
+    if (path === "/api/sessions/12/settings") return session;
+    return original(path, options);
+  });
+  await openChat("待发送");
+  expect(screen.getByText(/平台已移除，请重新选择/)).toBeTruthy();
+  const sendButton = screen.getByRole("button", { name: "发送消息" }) as HTMLButtonElement;
+  expect(sendButton.disabled).toBe(true);
+  fireEvent.change(screen.getByLabelText("模型提供商"), { target: { value: "ollama" } });
+  await waitFor(() => expect(sendButton.disabled).toBe(false));
+  expect(screen.queryByText(/平台已移除，请重新选择/)).toBeNull();
+});
+
+it("switches a conversation to a custom provider and uses its configured default model", async () => {
+  const original = api.getMockImplementation()!;
+  const custom = {
+    provider: "team-ai", display_name: "团队模型", configured: true, requires_api_key: true, is_custom: true,
+    default_model: "team/fast", models: ["team/long", "team/fast"],
+  };
+  api.mockImplementation(async (path, options) => {
+    if (path === "/api/providers") return { providers: [
+      { provider: "ollama", display_name: "Ollama", models: [session.model], default_model: session.model },
+      custom,
+    ] };
+    if (path === "/api/sessions/12/settings") return { ...session, provider: custom.provider, model: custom.default_model };
+    return original(path, options);
+  });
+  await openChat("");
+  fireEvent.change(screen.getByLabelText("模型提供商"), { target: { value: custom.provider } });
+  await screen.findByDisplayValue(custom.default_model);
+  expect(api).toHaveBeenCalledWith("/api/sessions/12/settings", {
+    method: "PATCH", body: JSON.stringify({ provider: custom.provider, model: custom.default_model }),
+  });
+});
 
 async function openTwoSessions() {
   const original = api.getMockImplementation()!;
@@ -200,7 +238,7 @@ it.each(["upload", "review"])("keeps a late %s response in its originating sessi
   api.mockReturnValueOnce(late);
   fireEvent.change(document.querySelector('input[type="file"]')!, { target: { files: [file] } });
   if (phase === "review") {
-    await waitFor(() => expect(api).toHaveBeenCalledWith("/api/file-review/files/8"), { timeout: 4000 });
+    await waitFor(() => expect(api).toHaveBeenCalledWith("/api/file-review/files/8?compact=true"), { timeout: 4000 });
   }
   await switchTo(otherSession);
   uploadFile(approved, 9, "second.pdf");
@@ -358,6 +396,147 @@ it("keeps an approved workbook unsendable until the selected model accepts its o
   expect(submit.disabled).toBe(false);
 });
 
+it("shows current format and request size limits before upload and preserves review-only uploads", async () => {
+  const original = api.getMockImplementation()!;
+  api.mockImplementation(async (path, options) => path === "/api/sessions/12"
+    ? { ...session, messages: [], attachment_max_bytes: 1024 * 1024, attachment_mime_types: ["application/pdf", "image/jpeg"] }
+    : original(path, options));
+  await openChat(clean.original_message);
+  const upload = screen.getByRole("button", { name: "上传附件" }) as HTMLButtonElement;
+  expect(upload.title).toMatch(/PDF、JPG\/JPEG.*1.* MB/);
+  expect(screen.getByText(/当前模型支持发送 PDF、JPG\/JPEG/)).toBeTruthy();
+  expect(upload.disabled).toBe(false);
+  let finish!: (value: unknown) => void;
+  api.mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+  const file = new File(["scan"], "TEST.DOCX", { type: "" });
+  fireEvent.change(document.querySelector('input[type="file"]')!, { target: { files: [file] } });
+  expect(screen.getByText(/仍将进行安全审核/)).toBeTruthy();
+  await act(async () => finish({
+    id: 10, original_filename: file.name, size_bytes: 4, content_type: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    status: "completed", review_result: approved,
+  }));
+  expect(screen.getByText(/不支持发送此格式的原文件（DOCX）/)).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "审核详情" }));
+  expect(within(screen.getByRole("dialog", { name: "附件审核通过" })).getByText(/不支持发送此格式/)).toBeTruthy();
+  expect(preview).not.toHaveBeenCalled();
+});
+
+it("offers compatible configured destinations only and waits for review after a deliberate switch", async () => {
+  const draft = { ...session, attachment_mime_types: [] };
+  const target = {
+    provider: "other", display_name: "项目平台", models: ["text", "files"], default_model: "text",
+    attachment_mime_types_by_model: { files: ["application/pdf"] }, configured: true, requires_api_key: true,
+  };
+  api.mockResolvedValueOnce({ providers: [
+    { provider: draft.provider, display_name: "本地", models: [draft.model], default_model: draft.model },
+    target,
+    { ...target, provider: "not-ready", display_name: "缺少密钥", configured: false },
+    { ...target, provider: "too-small", display_name: "超出限制", attachment_max_bytes: 99 },
+  ] }).mockResolvedValueOnce([draft]).mockResolvedValueOnce({ ...draft, messages: [] });
+  const input = await openChat(clean.original_message);
+  expect(screen.getByText(/未开启原件发送/)).toBeTruthy();
+  uploadFile({ ...approved, ...business, review_decision: "needs_confirmation" });
+  const report = within(await screen.findByRole("dialog", { name: "请确认附件风险" }));
+  expect(report.queryByRole("button", { name: "确认附件风险" })).toBeNull();
+  fireEvent.click(report.getByRole("button", { name: "返回对话" }));
+  const select = screen.getByRole("combobox", { name: "切换到兼容模型" }) as HTMLSelectElement;
+  expect([...select.options].map(option => option.textContent)).toEqual(["切换到兼容模型", "项目平台 · files"]);
+  expect(api.mock.calls.some(([path]) => path.endsWith("/settings"))).toBe(false);
+  api.mockResolvedValueOnce({ ...session, provider: "other", model: "files" });
+  fireEvent.change(select, { target: { value: select.options[1].value } });
+  fireEvent.click(await screen.findByRole("button", { name: "确认附件风险" }));
+  expect(api).toHaveBeenCalledWith("/api/sessions/12/settings", {
+    method: "PATCH", body: JSON.stringify({ provider: "other", model: "files" }),
+  });
+  expect(input.value).toBe(clean.original_message);
+  expect(screen.getByText("contacts.pdf")).toBeTruthy();
+  expect((screen.getByRole("button", { name: "发送消息" }) as HTMLButtonElement).disabled).toBe(false);
+  expect(preview).not.toHaveBeenCalled();
+  expect(stream).not.toHaveBeenCalled();
+});
+
+it("allows a file exactly at the limit, blocks one extra byte and leaves the original draft editable", async () => {
+  const original = api.getMockImplementation()!;
+  api.mockImplementation(async (path, options) => path === "/api/sessions/12"
+    ? { ...session, messages: [], attachment_max_bytes: 100 }
+    : original(path, options));
+  const input = await openChat(clean.original_message);
+  uploadFile(approved);
+  await screen.findByText("发送时将包含原文件。");
+  const submit = screen.getByRole("button", { name: "发送消息" }) as HTMLButtonElement;
+  expect(submit.disabled).toBe(false);
+  api.mockResolvedValueOnce({
+    id: 18, original_filename: "long.pdf", content_type: "application/pdf", size_bytes: 101,
+    status: "completed", review_result: approved,
+  });
+  const file = new File(["document"], "long.pdf", { type: "application/pdf" });
+  fireEvent.change(document.querySelector('input[type="file"]')!, { target: { files: [file] } });
+  await screen.findByText(/本次附件大小 101 B.*100 B/);
+  expect(submit.disabled).toBe(true);
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(preview).not.toHaveBeenCalled();
+  expect(screen.queryByRole("button", { name: "在新会话继续" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "移除附件" }));
+  expect(input.value).toBe(clean.original_message);
+  expect(submit.disabled).toBe(false);
+});
+
+it("moves an unsent draft to a new session when active history exceeds the combined request limit", async () => {
+  const original = api.getMockImplementation()!;
+  api.mockImplementation(async (path, options) => path === "/api/sessions/12"
+    ? { ...session, messages: [], attachment_max_bytes: 150, attachment_context: { size_bytes: 60, mime_types: ["application/pdf"] } }
+    : original(path, options));
+  const input = await openChat(clean.original_message);
+  uploadFile(approved);
+  await screen.findByText(/本次附件与历史附件合计 160 B.*150 B/);
+  const submit = screen.getByRole("button", { name: "发送消息" }) as HTMLButtonElement;
+  expect(submit.disabled).toBe(true);
+  api.mockResolvedValueOnce(otherSession).mockResolvedValueOnce([otherSession, session])
+    .mockResolvedValueOnce({ ...otherSession, messages: [], attachment_max_bytes: 150 });
+  fireEvent.click(screen.getByRole("button", { name: "在新会话继续" }));
+  await screen.findByRole("heading", { name: otherSession.title });
+  expect(screen.getByText("contacts.pdf")).toBeTruthy();
+  expect(input.value).toBe(clean.original_message);
+  expect(submit.disabled).toBe(false);
+  expect(preview).not.toHaveBeenCalled();
+  await switchTo(session);
+  expect(input.value).toBe("");
+  expect(screen.queryByText("contacts.pdf")).toBeNull();
+});
+
+it("keeps the completed history context across model switches and blocks incompatible text follow-ups", async () => {
+  const original = api.getMockImplementation()!;
+  api.mockImplementation(async (path, options) => path === "/api/providers"
+    ? { providers: [{ provider: session.provider, models: ["local", "text"], default_model: "local", display_name: "本地" }] }
+    : original(path, options));
+  const normalStream = stream.getMockImplementation()!;
+  stream.mockImplementation(async (path, options, emit) => normalStream(path, options, async event => {
+    const item = event as { event: string; response?: object };
+    if (item.event === "completed") {
+      item.response = { ...item.response, attachment_context: { size_bytes: 100, mime_types: ["application/pdf"] } };
+    }
+    await emit(event);
+  }));
+  const input = await openChat(clean.original_message);
+  uploadFile(approved);
+  await screen.findByText("发送时将包含原文件。");
+  preview.mockReturnValueOnce({ ...clean, attachment_file_id: 2 });
+  send();
+  await screen.findByText("已整理完毕。");
+  api.mockResolvedValueOnce({ ...session, model: "text", attachment_mime_types: [] });
+  fireEvent.change(screen.getByLabelText("模型"), { target: { value: "text" } });
+  await screen.findByText(/不支持对话历史中的 PDF 原件/);
+  fireEvent.change(input, { target: { value: "下一步" } });
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(preview).toHaveBeenCalledOnce();
+  expect(screen.getByText("已整理完毕。")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "在新会话继续" })).toBeTruthy();
+  api.mockResolvedValueOnce(session);
+  fireEvent.change(screen.getByLabelText("模型"), { target: { value: "local" } });
+  await waitFor(() => expect(screen.queryByText(/不支持对话历史中的 PDF 原件/)).toBeNull());
+  expect((screen.getByRole("button", { name: "发送消息" }) as HTMLButtonElement).disabled).toBe(false);
+});
+
 it("checks the hidden platform default before a demo user creates a first session", async () => {
   auth.role = "admin_demo";
   api.mockResolvedValueOnce({ providers: [
@@ -368,6 +547,8 @@ it("checks the hidden platform default before a demo user creates a first sessio
   await screen.findByText("暂无历史会话");
   uploadFile(approved);
   await screen.findByText(/当前平台不支持发送此格式/);
+  const options = screen.getByRole("combobox", { name: "切换到兼容平台" }) as HTMLSelectElement;
+  expect([...options.options].map(option => option.textContent)).toEqual(["切换到兼容平台", "OpenAI"]);
   const submit = screen.getByRole("button", { name: "发送消息" }) as HTMLButtonElement;
   expect(submit.disabled).toBe(true);
   fireEvent.change(screen.getByLabelText("模型提供商"), { target: { value: "openai" } });
@@ -387,6 +568,69 @@ it("does not release an attachment block when the personal information dialog is
   fireEvent.keyDown(input, { key: "Enter" });
   expect(preview).not.toHaveBeenCalled();
   expect(stream).not.toHaveBeenCalled();
+});
+
+it("reopens protected evidence for a custom business block and removes only the file", async () => {
+  const input = await openChat(clean.original_message);
+  uploadFile({
+    ...approved, review_decision: "block", contains_business_sensitive: true, risk_level: "high",
+    hits: [{ category: "custom:保密项目", risk_level: "high", location: "Page 2", reason: "RAW_DETAIL",
+      matched_text: "RAW_MATCH", masked_text: "春***9" }],
+  });
+  const notice = within(await screen.findByRole("dialog", { name: "附件已拦截" }));
+  expect(notice.getByText("保密项目")).toBeTruthy();
+  expect(notice.getByText("春***9")).toBeTruthy();
+  expect(notice.getByText("第 2 页")).toBeTruthy();
+  expect(notice.queryByRole("button", { name: /确认|发送/ })).toBeNull();
+  expect(screen.queryByText(/RAW_/)).toBeNull();
+  fireEvent.click(notice.getByRole("button", { name: "关闭" }));
+  const sendButton = screen.getByRole("button", { name: "发送消息" }) as HTMLButtonElement;
+  expect(sendButton.disabled).toBe(true);
+  fireEvent.click(screen.getByRole("button", { name: "审核详情" }));
+  const reopened = within(screen.getByRole("dialog"));
+  fireEvent.click(reopened.getByRole("button", { name: "移除附件" }));
+  expect(screen.queryByText("contacts.pdf")).toBeNull();
+  expect(input.value).toBe(clean.original_message);
+  expect(sendButton.disabled).toBe(false);
+  expect(preview).not.toHaveBeenCalled();
+});
+
+it("opens a blocked image result even when there is no business or personal information", async () => {
+  await openChat("请总结图片");
+  uploadFile({
+    ...approved, review_decision: "block",
+    image_recognition: { mode: "both", provider: "ollama", model: "local", findings: [
+      { type: "HATE", blocked: true, confidence: "HIGH" },
+    ] },
+  }, 4, "sample.png", "image/png");
+  const dialog = await screen.findByRole("dialog", { name: "附件已拦截" });
+  expect(within(dialog).getByText(/仇恨.*已阻断/)).toBeTruthy();
+  fireEvent(dialog, new Event("cancel", { cancelable: true }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect((screen.getByRole("button", { name: "发送消息" }) as HTMLButtonElement).disabled).toBe(true);
+});
+
+it("allows a retry for an incomplete attachment and makes approved details available on demand", async () => {
+  await openChat(clean.original_message);
+  uploadFile({ ...approved, review_decision: "unknown", failed_locations: ["private server error"] });
+  const dialog = within(await screen.findByRole("dialog", { name: "附件审核未完成" }));
+  expect(dialog.queryByText("private server error")).toBeNull();
+  expect(dialog.queryByRole("button", { name: /确认|发送/ })).toBeNull();
+  api.mockResolvedValueOnce({
+    id: 2, original_filename: "contacts.pdf", status: "processing", content_type: "application/pdf", size_bytes: 100,
+  }).mockResolvedValueOnce({ status: "completed", phase: "completed" }).mockResolvedValueOnce({
+    id: 2, original_filename: "contacts.pdf", status: "completed", content_type: "application/pdf",
+    review_result: approved, review_fingerprint: "new", size_bytes: 100,
+  });
+  fireEvent.click(dialog.getByRole("button", { name: "重新审核" }));
+  expect(api).toHaveBeenCalledWith("/api/file-review/files/2/retry?compact=true", { method: "POST" });
+  await screen.findByText("发送时将包含原文件。", {}, { timeout: 3000 });
+  expect(screen.queryByRole("dialog")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "审核详情" }));
+  const report = within(screen.getByRole("dialog", { name: "附件审核通过" }));
+  fireEvent.click(report.getByRole("button", { name: "返回对话" }));
+  expect((screen.getByRole("button", { name: "发送消息" }) as HTMLButtonElement).disabled).toBe(false);
+  expect(preview).not.toHaveBeenCalled();
 });
 
 it("opens the file chooser from a PII block and sends only a newly approved replacement", async () => {
@@ -427,6 +671,55 @@ it("acknowledges an attachment separately, then confirms its matching preview on
   expect(preview).toHaveBeenCalledOnce();
   expect(stream).toHaveBeenCalledOnce();
   expect(JSON.parse(String(stream.mock.calls[0][1].body)).attachment_file_id).toBe(2);
+});
+
+async function changePersonalRule() {
+  api.mockResolvedValueOnce({ rules: [{ name: "代号", keywords: ["TEST-DELTA"], enabled: false }] })
+    .mockResolvedValueOnce({ rules: [] });
+  fireEvent.click(screen.getByRole("button", { name: "个人规则" }));
+  fireEvent.click(await screen.findByRole("checkbox", { name: "启用规则 代号" }));
+  fireEvent.click(screen.getByRole("button", { name: "保存个人规则" }));
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "个人规则" })).toBeNull());
+}
+
+it("invalidates every draft attachment after a personal rule change and keeps the draft text", async () => {
+  const input = await openTwoSessions();
+  expect(api.mock.calls.some(([path]) => path === "/api/chat/business-rules")).toBe(false);
+  const text = input.value;
+  uploadFile(approved);
+  await screen.findByText("发送时将包含原文件。");
+  await switchTo(otherSession);
+  uploadFile({ ...approved, ...business, review_decision: "needs_confirmation" }, 3, "project.pdf");
+  fireEvent.click(await screen.findByRole("button", { name: "确认附件风险" }));
+  await screen.findByText("发送时将包含原文件。");
+  await changePersonalRule();
+  const stale = "个人规则已更新，请重新审核或重新上传附件。";
+  expect(screen.getByText(stale)).toBeTruthy();
+  expect(screen.getByRole("button", { name: "重新审核" })).toBeTruthy();
+  expect((screen.getByRole("button", { name: "发送消息" }) as HTMLButtonElement).disabled).toBe(true);
+  await switchTo(session);
+  expect(input.value).toBe(text);
+  expect(screen.getByText(stale)).toBeTruthy();
+  expect((screen.getByRole("button", { name: "发送消息" }) as HTMLButtonElement).disabled).toBe(true);
+  uploadFile(approved, 4, "replacement.pdf");
+  await screen.findByText("发送时将包含原文件。");
+  expect(screen.queryByText(stale)).toBeNull();
+  expect(preview).not.toHaveBeenCalled();
+});
+
+it("clears the old preview after saving personal rules and requires a new scan", async () => {
+  preview.mockReturnValue(pii);
+  const input = await openChat(pii.original_message);
+  send();
+  await screen.findByRole("button", { name: "发送脱敏内容" });
+  await changePersonalRule();
+  expect(screen.queryByRole("button", { name: "发送脱敏内容" })).toBeNull();
+  expect(screen.getByText("个人规则已保存。")).toBeTruthy();
+  expect(input.value).toBe(pii.original_message);
+  send();
+  await screen.findByRole("button", { name: "发送脱敏内容" });
+  expect(preview).toHaveBeenCalledTimes(2);
+  expect(stream).not.toHaveBeenCalled();
 });
 
 it("sends a clean message on Enter, excluding IME composition, repeats and Shift+Enter", async () => {

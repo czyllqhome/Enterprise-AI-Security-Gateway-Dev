@@ -18,7 +18,7 @@ from ..schemas.console import (
     TokenUsageMonitoringResponse,
 )
 from ..schemas.image_recognition import (
-    ImageRecognitionConfigResponse, ImageRecognitionConfigUpdate, ImageRecognitionPlatformConfig,
+    IMAGE_INPUT_SUPPORT, ImageRecognitionConfigResponse, ImageRecognitionConfigUpdate, ImageRecognitionPlatformConfig,
 )
 from ..schemas.pii import PiiConfig, PiiConfigUpdate
 from ..services.console_service import ConsoleService
@@ -47,16 +47,15 @@ def _scanners_for_user(response: ConsoleScannersResponse, user: User) -> Console
         catalog = get_provider_catalog()
         business.model = ""
         business.detail = ""
+        business.enterprise = None
         business.options = [
             BusinessSensitiveScannerOption(
                 provider=provider, label=catalog[provider].display_name, model="", description="",
             )
             for provider in dict.fromkeys(option.provider for option in business.options)
+            if provider in catalog
         ]
-    if pii := response.pii_config:
-        response.pii_config = {
-            "engine": pii["engine"], "available": pii["available"], "threshold": pii["threshold"], "models": {},
-        }
+    response.pii_config = None
     return response
 
 
@@ -83,6 +82,8 @@ def update_image_recognition_config(
         )
     elif not isinstance(payload, ImageRecognitionConfigUpdate):
         raise HTTPException(status_code=422, detail="请选择图像识别模型。")
+    if payload.mode != "ocr" and IMAGE_INPUT_SUPPORT.get(payload.provider, {}).get(payload.model) is False:
+        raise HTTPException(status_code=422, detail="该模型仅支持文本，请切换为仅 OCR 文字识别或选择支持图片输入的模型。")
     settings.set_image_recognition_config(payload)
     return settings.get_image_recognition_settings(include_models=not demo)
 
@@ -103,12 +104,12 @@ def update_pii_scanner_config(
     current_user: User = Depends(require_admin),
     db: Session = Depends(get_db),
 ) -> ConsoleScannersResponse:
+    if is_demo_admin(current_user):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="演示管理员不能修改 PII 识别方案。")
     try:
-        response = ConsoleService(db).update_pii_config(PiiConfig(**payload.model_dump()))
-        return _scanners_for_user(response, current_user)
+        return ConsoleService(db).update_pii_config(PiiConfig(**payload.model_dump()))
     except RuntimeError as exc:
-        detail = "当前个人信息识别平台不可用。" if is_demo_admin(current_user) else str(exc)
-        raise HTTPException(status_code=503, detail=detail) from exc
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
 @router.get("/performance", response_model=ScannerPerformanceResponse)
@@ -152,7 +153,9 @@ def update_scanners(
     db: Session = Depends(get_db),
 ) -> ConsoleScannersResponse:
     try:
-        response = ConsoleService(db).update_scanners(payload.enabled_scanners, strict_mode=payload.strict_mode)
+        response = ConsoleService(db).update_scanners(
+            payload.enabled_scanners, strict_mode=payload.strict_mode, rule_policy=payload.rule_policy,
+        )
         return _scanners_for_user(response, current_user)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
@@ -165,8 +168,15 @@ def update_business_sensitive_scanner_config(
     db: Session = Depends(get_db),
 ) -> ConsoleScannersResponse:
     try:
-        model = _platform_model(db, payload.provider, payload.model) if is_demo_admin(current_user) else payload.model
-        response = ConsoleService(db).update_business_sensitive_config(provider=payload.provider, model=model)
+        model = payload.model
+        if is_demo_admin(current_user):
+            if payload.provider == "enterprise" or payload.base_url is not None or payload.api_key is not None:
+                raise HTTPException(status_code=403, detail="演示管理员不能配置企业微调模型。")
+            model = _platform_model(db, payload.provider, model)
+        response = ConsoleService(db).update_business_sensitive_config(
+            provider=payload.provider, model=model, base_url=payload.base_url,
+            api_key=payload.api_key.get_secret_value() if payload.api_key is not None else None,
+        )
         return _scanners_for_user(response, current_user)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
@@ -186,7 +196,7 @@ def get_last_scan(
         scan.model = ""
         if scan.pii_metadata:
             scan.pii_metadata = {
-                key: scan.pii_metadata[key] for key in ("enabled", "actual_engine", "engine", "threshold")
+                key: scan.pii_metadata[key] for key in ("enabled", "actual_engine")
                 if key in scan.pii_metadata
             }
     return scan

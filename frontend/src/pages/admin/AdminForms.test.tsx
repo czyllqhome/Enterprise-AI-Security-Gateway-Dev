@@ -56,20 +56,20 @@ it("resets a local account password using the selected user's id and a masked fi
   });
 });
 
-it("sends a blank provider key only after explicit confirmation", async () => {
+it("clears a stored provider key only after explicit confirmation", async () => {
   api.mockResolvedValue(catalog);
   render(<ApiKeysPage />);
   await screen.findByText("demo****1234");
-  fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
+  fireEvent.click(screen.getByRole("button", { name: "清除密钥" }));
   expect(screen.getByRole("dialog", { name: "清除现有密钥" })).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "取消" }));
   expect(api.mock.calls.some(([, options]) => options?.method === "POST")).toBe(false);
-  fireEvent.click(screen.getByRole("button", { name: "保存配置" }));
+  fireEvent.click(screen.getByRole("button", { name: "清除密钥" }));
   fireEvent.click(screen.getByRole("button", { name: "清除并保存" }));
-  expect(await screen.findByText("配置已保存。")).toBeTruthy();
+  expect(await screen.findByText("已清除密钥并保存配置。")).toBeTruthy();
   expect(api).toHaveBeenCalledWith("/api/providers", {
     method: "POST",
-    body: JSON.stringify({ provider: "openai", api_key: "", base_url: "https://example.com", default_model: "example", models: ["example"] }),
+    body: JSON.stringify({ provider: "openai", api_key: "", base_url: "https://example.com", clear_api_key: true, default_model: "example", models: ["example"] }),
   });
 });
 

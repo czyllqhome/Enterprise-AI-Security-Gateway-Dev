@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -226,25 +226,125 @@ def test_file_list_requires_auth_and_scopes_regular_users(client, db_session):
     assert returned_ids == {alice_file.id, bob_file.id}
 
 
-def test_file_detail_requires_owner_or_admin(client, db_session):
+@pytest.mark.parametrize("compact", [False, True])
+def test_file_detail_requires_owner_or_admin(client, db_session, compact):
     create_user(db_session, "alice")
     create_user(db_session, "admin", role="admin")
     alice_file = create_uploaded_file(db_session, uploaded_by="alice", filename="alice.pdf")
     bob_file = create_uploaded_file(db_session, uploaded_by="bob", filename="bob.pdf")
 
-    response = client.get(f"/api/file-review/files/{alice_file.id}")
+    params = {"compact": compact}
+    response = client.get(f"/api/file-review/files/{alice_file.id}", params=params)
     assert response.status_code == 401
 
-    response = client.get(f"/api/file-review/files/{alice_file.id}", headers=auth_headers("alice"))
+    response = client.get(f"/api/file-review/files/{alice_file.id}", params=params, headers=auth_headers("alice"))
     assert response.status_code == 200
     assert response.json()["id"] == alice_file.id
 
-    response = client.get(f"/api/file-review/files/{bob_file.id}", headers=auth_headers("alice"))
+    response = client.get(f"/api/file-review/files/{bob_file.id}", params=params, headers=auth_headers("alice"))
     assert response.status_code == 404
 
-    response = client.get(f"/api/file-review/files/{bob_file.id}", headers=auth_headers("admin"))
+    response = client.get(f"/api/file-review/files/{bob_file.id}", params=params, headers=auth_headers("admin"))
     assert response.status_code == 200
     assert response.json()["id"] == bob_file.id
+
+
+def test_compact_detail_limits_queries_and_exposes_only_masked_findings_to_authorized_users(client, db_session):
+    from app.models.attachment import AttachmentIdentity
+
+    alice = create_user(db_session, "alice")
+    create_user(db_session, "bob")
+    create_user(db_session, "demo", role="admin_demo")
+    # The historical username must not override the verified owner ID.
+    record = create_completed_uploaded_file(
+        db_session, uploaded_by="bob", filename="review.pdf", text="private-body",
+        review_result={
+            "review_decision": "block", "duration_ms": 180.5, "summary": "private-summary",
+            "model": "private-model", "failed_locations": ["private-failure"],
+            "image_recognition": {"mode": "both", "provider": "ollama", "model": "private-vision",
+                                  "findings": [{"type": "BUSINESS", "confidence": "HIGH", "blocked": True}]},
+            "hits": [{"category": "custom:项目代号", "risk_level": "high", "location": "Page 2",
+                      "matched_text": "private-keyword", "masked_text": "星***图", "reason": "private-reason"}],
+            "pii_result": {
+                "status": "blocked", "failed_locations": ["private-pii-failure"], "hit_count": 1,
+                "models": {"zh": "private-pii-model"},
+                "findings": [{"type": "EMAIL_ADDRESS", "location": "Page 1", "masked": "a***@***",
+                              "start": 0, "end": 14, "source": "custom_regex"}],
+            },
+        },
+    )
+    record.stored_filename = "private-storage-name"
+    record.storage_path = "/private-storage-path/review.pdf"
+    record.extraction_summary = "private-extraction"
+    record.error_message = "private-error"
+    file_id = record.id
+    db_session.add(AttachmentIdentity(file_id=file_id, owner_user_id=alice.id, sha256="a" * 64,
+                                      verified_mime="application/pdf", decision="block"))
+    db_session.commit()
+    db_session.expunge_all()
+    url = f"/api/file-review/files/{file_id}?compact=true"
+    assert client.get(url, headers=auth_headers("bob")).status_code == 404
+
+    statements = []
+
+    def capture(conn, cursor, statement, parameters, context, executemany):
+        if "uploaded_files" in statement.lower():
+            statements.append(statement.lower())
+
+    engine = db_session.get_bind()
+    event.listen(engine, "before_cursor_execute", capture)
+    try:
+        for username in ("alice", "demo"):
+            response = client.get(url, headers=auth_headers(username))
+            assert response.status_code == 200
+            assert "private-" not in response.text
+            data = response.json()
+            assert data["original_filename"] == "review.pdf"
+            assert data["extracted_text"] is None and data["extracted_segments"] == []
+            assert not any(data[field] for field in ("storage_path", "stored_filename", "error_message", "extraction_summary"))
+            review = data["review_result"]
+            assert review["review_decision"] == "block" and review["duration_ms"] == 180.5
+            assert not review["model"] and not review["summary"] and not review["pii_result"]["failed_locations"]
+            assert not review["pii_result"]["models"] and not review["image_recognition"]["model"]
+            assert review["image_recognition"]["findings"][0]["blocked"]
+            assert review["pii_result"]["findings"][0]["masked"] == "a***@***"
+            hit, = review["hits"]
+            assert not hit["matched_text"] and not hit["reason"]
+            assert (hit["category"], hit["masked_text"], hit["location"]) == ("custom:项目代号", "星***图", "Page 2")
+    finally:
+        event.remove(engine, "before_cursor_execute", capture)
+    assert statements and all("extracted_text" not in sql and "extracted_segments_json" not in sql for sql in statements)
+    stored = db_session.get(UploadedFile, file_id)
+    assert stored.review_result_json["hits"][0]["matched_text"] == "private-keyword"
+    assert stored.extracted_text == "private-body"
+
+
+def test_compact_confirmation_keeps_fingerprint_and_respects_policy_changes(client, db_session, monkeypatch):
+    from app.models.attachment import AttachmentIdentity
+
+    owner = create_user(db_session, "owner")
+    record = create_completed_uploaded_file(
+        db_session, uploaded_by=owner.username, filename="quote.pdf", text="original offer",
+        review_result={"review_decision": "needs_confirmation", "pii_result": {"status": "passed"},
+                       "summary": "offer summary", "hits": [{"category": "pricing", "risk_level": "medium",
+                       "location": "Page 1", "matched_text": "original offer", "masked_text": "o***r"}]},
+    )
+    file_id = record.id
+    db_session.add(AttachmentIdentity(file_id=file_id, owner_user_id=owner.id, verified_mime="application/pdf",
+        sha256="a" * 64, reviewed_sha256="a" * 64, decision="needs_confirmation", review_policy="v1"))
+    db_session.commit()
+    policy = "v1"
+    monkeypatch.setattr("app.services.file_review_service.current_file_review_policy", lambda *args: policy)
+    url = f"/api/file-review/files/{file_id}"
+    compact = client.get(url + "?compact=true", headers=auth_headers("owner")).json()
+    full = client.get(url, headers=auth_headers("owner")).json()
+    assert full["review_fingerprint"] and compact["review_fingerprint"] == full["review_fingerprint"]
+    assert compact["review_result"]["review_decision"] == "needs_confirmation"
+    assert full["review_result"]["hits"][0]["matched_text"] == "original offer"
+    assert full["extracted_segments"][0]["text"] == "original offer"
+    policy = "v2"
+    old = client.get(url + "?compact=true", headers=auth_headers("owner")).json()
+    assert old["review_result"]["review_decision"] == "unknown"
 
 
 def pdf_bytes():
@@ -278,7 +378,7 @@ def test_status_and_retry_require_file_permission(client, db_session):
     db_session.add(AttachmentIdentity(file_id=record.id, owner_user_id=user.id,
         sha256="a" * 64, verified_mime="application/pdf", decision="unknown"))
     db_session.commit()
-    for method, suffix in [("GET", "status"), ("POST", "retry")]:
+    for method, suffix in [("GET", "status"), ("GET", "progress"), ("POST", "retry")]:
         url = f"/api/file-review/files/{record.id}/{suffix}"
         assert client.request(method, url).status_code == 401
         assert client.request(method, url, headers=auth_headers("bob")).status_code == 404
@@ -287,8 +387,11 @@ def test_status_and_retry_require_file_permission(client, db_session):
     assert "extracted_text" not in status_response.json()
     assert "storage_path" not in status_response.json()
     assert status_response.json()["completed_checkpoints"] == 0
-    retry = client.post(f"/api/file-review/files/{record.id}/retry", headers=auth_headers("alice"))
+    retry = client.post(f"/api/file-review/files/{record.id}/retry?compact=true", headers=auth_headers("alice"))
     assert retry.status_code == 200
+    assert not retry.json()["storage_path"] and not retry.json()["stored_filename"]
+    progress = client.get(f"/api/file-review/files/{record.id}/progress", headers=auth_headers("alice"))
+    assert progress.json() == {"status": "processing", "phase": "queued"}
     assert retry.json()["status"] == "processing"
     assert db_session.get(ReviewJob, record.id).state == "queued"
 

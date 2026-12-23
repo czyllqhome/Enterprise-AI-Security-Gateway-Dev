@@ -83,6 +83,32 @@ it("saves recognition mode, provider, custom model, and independent filter stren
   });
 });
 
+it("explains Bailian image inputs, preventing text-only selections only for modes that send pixels", async () => {
+  activeImage = {
+    ...image, configured: true, config: { ...image.config, provider: "qwen", model: "qwen3.8-flash" },
+    providers: [{ provider: "qwen", models: ["qwen3.8-flash", "deepseek-v4-flash", "deepseek-v4-pro"] }],
+    image_input_support: { qwen: { "qwen3.8-flash": true, "deepseek-v4-flash": false, "deepseek-v4-pro": false } },
+  };
+  render(<ScannersPage />);
+  await screen.findByText("支持图片输入");
+  expect(screen.getByText(/图片和提取到的 OCR 文字/)).toBeTruthy();
+  const save = screen.getByText<HTMLButtonElement>("保存图像识别配置");
+  const model = screen.getByLabelText("图像审核模型");
+  const mode = screen.getByLabelText("识别模式");
+  fireEvent.change(model, { target: { value: "deepseek-v4-flash" } });
+  expect(screen.getByText(/仅支持文本/)).toBeTruthy();
+  expect(save.disabled).toBe(true);
+  fireEvent.change(mode, { target: { value: "ocr" } });
+  expect(save.disabled).toBe(false);
+  expect(screen.getByText(/不发送图片/)).toBeTruthy();
+  fireEvent.change(mode, { target: { value: "multimodal" } });
+  expect(save.disabled).toBe(true);
+  fireEvent.change(model, { target: { value: "" } });
+  fireEvent.change(screen.getByLabelText("自定义模型名称"), { target: { value: "vision-custom" } });
+  expect(screen.getByText(/请确认所选模型支持图片输入/)).toBeTruthy();
+  expect(save.disabled).toBe(false);
+});
+
 it("keeps a custom Ollama model editable when saving fails", async () => {
   saveImage.mockRejectedValue(new Error("保存失败"));
   render(<ScannersPage />);

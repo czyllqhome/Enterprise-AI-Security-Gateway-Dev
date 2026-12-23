@@ -6,7 +6,9 @@ from .openai_client import LLMProviderError
 
 
 class BedrockClient(BaseLLMClient):
-    def __init__(self, *, region_name: str, provider_label: str = "AWS Bedrock") -> None:
+    def __init__(
+        self, *, region_name: str, provider_label: str = "AWS Bedrock", timeout_seconds: float | None = None,
+    ) -> None:
         self.provider_label = provider_label
         settings = get_settings()
         try:
@@ -24,9 +26,9 @@ class BedrockClient(BaseLLMClient):
                 "bedrock-runtime",
                 region_name=region_name,
                 config=Config(
-                    connect_timeout=settings.bedrock_timeout_seconds,
-                    read_timeout=settings.bedrock_timeout_seconds,
-                    retries={"max_attempts": 2},
+                    connect_timeout=timeout_seconds or settings.bedrock_timeout_seconds,
+                    read_timeout=timeout_seconds or settings.bedrock_timeout_seconds,
+                    retries={"max_attempts": 0 if timeout_seconds is not None else 2},
                 ),
             )
         except Exception as exc:

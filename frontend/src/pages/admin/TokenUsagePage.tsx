@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useState } from "react";
-import { RefreshCw, Search } from "lucide-react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
+import { CircleHelp, RefreshCw, Search } from "lucide-react";
 import { apiFetch } from "../../api/client";
 import type { TokenUsageMonitoring, TokenUsageUser } from "../../api/types";
 import { formatDateTime } from "../../utils/format";
@@ -66,7 +67,7 @@ export function TokenUsagePage() {
         {notice}
         <section className="token-summary-grid" aria-label="用量汇总">
           <TokenMetric label="Token 总量" value={data.total_tokens} detail={`${formatNumber(data.total_users)} 名用户 · ${formatNumber(data.total_requests)} 次请求`} />
-          <TokenMetric label="输入 Token" value={data.input_tokens} detail={demo ? "提交检测的输入内容" : `分词器 ${data.encoding_name}`} />
+          <TokenMetric label="输入 Token" value={data.input_tokens} detail={demo ? "提交检测的输入内容" : `备用分词器 ${data.encoding_name}`} />
           <TokenMetric label="输出 Token" value={data.output_tokens} detail="确认发送后的对话回复" />
           <TokenMetric label="达到阈值的请求" value={data.over_limit_events} detail={`单次输入 ≥ ${formatNumber(data.token_limit)} Token`} tone={data.over_limit_events ? "limit" : "normal"} />
         </section>
@@ -100,10 +101,20 @@ export function TokenUsagePage() {
               <thead>
                 <tr>
                   <th>{demo ? "用户 / 常用提供商" : "用户 / 常用模型"}</th>
-                  <th>总量</th>
-                  <th>输入 / 输出</th>
+                  <UsageHeading label="总量">
+                    <strong>总量 = 累计输入 Token + 累计输出 Token</strong>
+                    按该用户在统计范围内的所有扫描记录汇总。用量由网关本地估算，实际计费以提供商为准。
+                  </UsageHeading>
+                  <UsageHeading label="输入 / 输出">
+                    <span><b>输入</b> 按每次扫描的原文估算，未保存原文时用脱敏文本。被拦截的请求也计入输入。</span>
+                    <span><b>输出</b> 按确认发送后记录的原始回复估算，没有回复时计 0。</span>
+                    <span>网关在本地分词，按用户分别累加输入和输出。分词库不可用时按字符数估算。</span>
+                  </UsageHeading>
                   <th>请求数</th>
-                  <th>最大单次输入 / 阈值</th>
+                  <UsageHeading label="最大单次输入 / 阈值">
+                    <span>左侧是该用户单次请求中最多的输入 Token 数，右侧是单次输入的监控阈值。</span>
+                    <span>每次输入达到或超过 {formatNumber(data.token_limit)} Token 就记为一次达限。输出不参与比较。</span>
+                  </UsageHeading>
                   <th>输入风险</th>
                   <th>最近活动</th>
                 </tr>
@@ -120,6 +131,45 @@ export function TokenUsagePage() {
       </div>
     </>
   );
+}
+
+function UsageHeading({ label, children }: { label: string; children: ReactNode }) {
+  const id = useId();
+  const trigger = useRef<HTMLButtonElement>(null);
+  const tooltip = useRef<HTMLDivElement>(null);
+  const [open, setOpen] = useState(false);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    // The table scrolls horizontally. Keep the explanation outside its clipping area.
+    const anchor = trigger.current!.getBoundingClientRect();
+    const tip = tooltip.current!;
+    const center = anchor.left + anchor.width / 2;
+    const maxLeft = document.documentElement.clientWidth - tip.offsetWidth - 12;
+    tip.style.left = Math.max(12, Math.min(center - tip.offsetWidth / 2, maxLeft)) + "px";
+    tip.style.top = (anchor.top > tip.offsetHeight + 8 ? anchor.top - tip.offsetHeight : anchor.bottom) + "px";
+
+    const close = () => setOpen(false);
+    const escape = (event: KeyboardEvent) => { if (event.key === "Escape") close(); };
+    window.addEventListener("keydown", escape);
+    window.addEventListener("scroll", close, true);
+    window.addEventListener("resize", close);
+    return () => {
+      window.removeEventListener("keydown", escape);
+      window.removeEventListener("scroll", close, true);
+      window.removeEventListener("resize", close);
+    };
+  }, [open]);
+
+  return <th className="usage-heading" scope="col" onMouseEnter={() => setOpen(true)} onMouseLeave={() => setOpen(false)}>
+    <button type="button" ref={trigger} aria-describedby={open ? id : undefined}
+      onFocus={() => setOpen(true)} onBlur={() => setOpen(false)} onClick={() => setOpen(true)}>
+      {label}<CircleHelp size={14} aria-hidden="true" />
+    </button>
+    {open && createPortal(<div className="usage-tooltip" ref={tooltip} role="tooltip" id={id}>
+      <div>{children}</div>
+    </div>, document.body)}
+  </th>;
 }
 
 function TokenMetric({ label, value, detail, tone = "normal" }: { label: string; value: number; detail: string; tone?: string }) {
