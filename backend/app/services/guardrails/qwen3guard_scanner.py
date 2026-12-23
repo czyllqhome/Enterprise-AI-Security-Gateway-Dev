@@ -11,6 +11,7 @@ from pathlib import Path
 from ...core.config import get_settings
 from ...core.local_model_device import resolve_local_model_device
 from ...core.model_cache import configure_local_model_cache
+from .prompt_injection_detector import detect_prompt_injection_signals
 
 logger = logging.getLogger(__name__)
 
@@ -203,12 +204,23 @@ class Qwen3GuardScanner:
         # Generation appends tokens after the padded width, including for
         # shorter inputs. Never decode any part of a user's prompt as a verdict.
         width = len(model_inputs.input_ids[0])
-        for row in generated_ids:
+        for candidate, row in zip(candidates, generated_ids, strict=True):
             raw_output = tokenizer.decode(row[width:].tolist(), skip_special_tokens=True)
             safety_label, categories = self._parse_output(raw_output)
             if safety_label is None:
                 raise RuntimeError("Qwen3Guard returned an invalid batch verdict.")
-            results.append(Qwen3GuardModerationResult(safety_label, categories, raw_output))
+            # Batched CPU inference can move a borderline verdict between
+            # Unsafe and Controversial. The distinction matters for topic
+            # exceptions. Resolve it with the original unpadded input, and
+            # also double-check injection signals even if the batch said Safe.
+            signals = detect_prompt_injection_signals(candidate)
+            if safety_label.casefold() == "controversial" or signals.strong or signals.supporting:
+                checked = self.scan_prompt(candidate)
+                if self._parse_output(checked.raw_output)[0] is None:
+                    raise RuntimeError("Qwen3Guard returned an invalid individual verdict.")
+                results.append(checked)
+            else:
+                results.append(Qwen3GuardModerationResult(safety_label, categories, raw_output))
         return results
 
     @property
