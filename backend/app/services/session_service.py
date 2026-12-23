@@ -1,16 +1,28 @@
-from sqlalchemy import desc, func, select
+import re
+
+from sqlalchemy import desc, func, select, update
 from sqlalchemy.orm import Session
 
 from ..core.config import get_settings
+from ..models.chat_log import ChatLog
+from ..models.chat_message import ChatMessage
 from ..models.chat_session import ChatSession
 from ..schemas.messages import MessageResponse
 from ..schemas.sessions import SessionDetail
 from .chat_context import active_history, attachment_context, recent_messages
 from .provider_credential_service import ProviderCredentialService, UnsupportedProviderError
+from .session_title import BUSINESS_TITLE, DEFAULT_TITLE, fallback_title, question_text, summarize_question
 
 
 class SessionNotFoundError(Exception):
     pass
+
+
+def _legacy_title(session: ChatSession) -> bool:
+    return session.title_pending is None and (
+        session.title == "New Chat"
+        or bool(re.fullmatch(re.escape(session.created_by) + r" · Chat \d+", session.title))
+    )
 
 
 class SessionService:
@@ -37,9 +49,10 @@ class SessionService:
             if provider_details.is_custom and selected_model not in provider_details.models:
                 raise UnsupportedProviderError("该模型不在平台的可用模型列表中。")
         normalized_username = (username or "").strip() or "Guest"
-        normalized_title = (title or "").strip() or self._generate_default_title(normalized_username)
+        normalized_title = (title or "").strip()
         session = ChatSession(
-            title=normalized_title,
+            title=normalized_title or DEFAULT_TITLE,
+            title_pending=not normalized_title,
             created_by=normalized_username,
             provider=provider_name,
             model=selected_model,
@@ -71,7 +84,7 @@ class SessionService:
         newest_messages = recent_messages(self.db, session_id, max(display_limit, self.settings.chat_context_max_messages))
         return SessionDetail(
             id=session.id,
-            title=session.title,
+            title=self.display_title(session),
             created_by=session.created_by,
             provider=session.provider,
             model=session.model,
@@ -107,9 +120,62 @@ class SessionService:
         self.db.refresh(session)
         return session
 
-    def _generate_default_title(self, username: str) -> str:
-        normalized_username = username.strip() or "Guest"
-        session_count = self.db.scalar(
-            select(func.count(ChatSession.id)).where(ChatSession.created_by == normalized_username),
-        ) or 0
-        return f"{normalized_username} · Chat {int(session_count) + 1}"
+    def display_titles(self, sessions: list[ChatSession]) -> dict[int, str]:
+        """Read legacy defaults in one batch without rewriting chat history."""
+        legacy = {item.id for item in sessions if _legacy_title(item)}
+        titles = {item.id: DEFAULT_TITLE if item.id in legacy else item.title for item in sessions}
+        if legacy:
+            first_ids = select(func.min(ChatMessage.id)).where(
+                ChatMessage.session_id.in_(legacy), ChatMessage.role == "user",
+            ).group_by(ChatMessage.session_id)
+            rows = self.db.execute(
+                select(ChatMessage.session_id, func.substr(ChatMessage.sanitized_content, 1, 512),
+                       ChatLog.detected_entity_types)
+                .outerjoin(ChatLog, ChatLog.message_id == ChatMessage.id)
+                .where(ChatMessage.id.in_(first_ids))
+            )
+            for session_id, text, types in rows:
+                sensitive = any(kind.startswith("BUSINESS_SENSITIVE") for kind in types or [])
+                titles[session_id] = BUSINESS_TITLE if sensitive else fallback_title(question_text(text))
+        return titles
+
+    def display_title(self, session: ChatSession) -> str:
+        return self.display_titles([session])[session.id]
+
+    def set_first_title(self, session: ChatSession, sanitized: str, *, business_sensitive: bool) -> None:
+        """Called under the confirmation's session lock before inserting the user message."""
+        if not session.title_pending and not _legacy_title(session):
+            return
+        if self.db.scalar(select(ChatMessage.id).where(
+            ChatMessage.session_id == session.id, ChatMessage.role == "user",
+        ).limit(1)) is not None:
+            return
+        question = "" if business_sensitive else question_text(sanitized)
+        session.title = BUSINESS_TITLE if business_sensitive else fallback_title(question)
+        session.title_pending = bool(question and self.settings.session_title_model.strip())
+
+    def summarize_title(self, session_id: int, username: str) -> str:
+        session = self.get_session(session_id, username=username)
+        if not session.title_pending:
+            return self.display_title(session)
+        question = question_text(self.db.scalar(
+            select(func.substr(ChatMessage.sanitized_content, 1, 512)).where(
+                ChatMessage.session_id == session_id, ChatMessage.role == "user",
+            ).order_by(ChatMessage.id).limit(1)
+        ))
+        fallback = session.title
+        if not question or fallback != fallback_title(question):
+            return fallback
+        # Claim once and release the database connection before model inference.
+        # Metadata writes must not reorder the user's recent conversations.
+        target = update(ChatSession).where(
+            ChatSession.id == session_id, ChatSession.created_by == username, ChatSession.title == fallback,
+        ).values(updated_at=ChatSession.updated_at)
+        claimed = self.db.execute(target.where(ChatSession.title_pending.is_(True)).values(title_pending=False))
+        self.db.commit()
+        if claimed.rowcount == 1:
+            title = summarize_question(question, self.settings)
+            if title:
+                self.db.execute(target.values(title=title))
+                self.db.commit()
+        return self.get_session(session_id, username=username).title

@@ -327,7 +327,8 @@ class ChatService:
             return {"completed_response": AssistantReplyResponse(
                 attachment_context=attachment_context(self.db, self._active_history(session.id)),
                 session_id=session.id,
-                session_title=session.title,
+                session_title=self.session_service.display_title(session),
+                session_title_pending=bool(session.title_pending),
                 user_message=self.db.get(ChatMessage, snapshot.user_message_id),
                 assistant_message=self.db.get(ChatMessage, snapshot.assistant_message_id),
             )}
@@ -381,6 +382,10 @@ class ChatService:
             self.db.rollback()
             raise ScanConfirmationError("This preview has already been consumed.")
         self.scan_event_service.claim_for_confirmation(event)
+        self.session_service.set_first_title(
+            session, sanitized_message,
+            business_sensitive=bool((event.business_sensitive_result_json or {}).get("contains_business_sensitive")),
+        )
         user_message = ChatMessage(
             session_id=session.id,
             role="user",
@@ -407,7 +412,6 @@ class ChatService:
             "event_id": event.id,
             "snapshot_id": snapshot.id,
             "session_id": session.id,
-            "session_title": session.title,
             "session_model": session.model,
             "user_message_id": user_message.id,
             "llm_messages": llm_messages,
@@ -463,7 +467,8 @@ class ChatService:
         return AssistantReplyResponse(
             attachment_context=attachment_context(self.db, self._active_history(session.id)),
             session_id=session.id,
-            session_title=prepared["session_title"],
+            session_title=self.session_service.display_title(session),
+            session_title_pending=bool(session.title_pending),
             user_message=user_message,
             assistant_message=assistant_message,
         )

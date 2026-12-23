@@ -32,6 +32,9 @@ def ensure_schema_compatibility(engine) -> None:
         return
 
     column_names = {column["name"] for column in inspector.get_columns("chat_sessions")}
+    if "title_pending" not in column_names:
+        with engine.begin() as connection:
+            connection.execute(text("ALTER TABLE chat_sessions ADD COLUMN title_pending BOOLEAN"))
     if "created_by" not in column_names:
         with engine.begin() as connection:
             connection.execute(

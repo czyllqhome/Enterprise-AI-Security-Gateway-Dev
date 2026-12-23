@@ -32,6 +32,14 @@ Microsoft 企业及个人账号登录已支持管理员预授权，保留原账�
 - 后端单元测试为提高隔离性和执行速度，部分使用进程内 SQLite；这些测试数据库不会进入应用运行路径。前端已配置 Vitest、Testing Library 和 jsdom，用于登录回调、用户删除及日志界面测试；尚未配置自动化 E2E 测试。
 - 仓库中仍保留 `backend/app/static/` 旧静态页面资源，但主线前端已经迁移到 `frontend/`。
 
+## 聊天会话与消息导航
+
+新会话默认显示“新对话”。首个问题确认发送后，系统先截取已脱敏的提问作为标题，回复完成后再尝试用本机 Ollama 概括主题。标题生成只读取首问，最多取 512 个字符，不读取文件或助手回复。命中商务敏感的首问使用“商务内容咨询”。原有的“用户名 · Chat N”会话在列表和详情中显示首问短标题，自定义标题保留。
+
+标题服务复用 `BUSINESS_SENSITIVE_OLLAMA_URL`，只接受本机回环地址。`SESSION_TITLE_MODEL` 默认使用 `qwen3.5:4b`，设为空可关闭模型概括。`SESSION_TITLE_TIMEOUT_SECONDS` 默认 12 秒。模型不可用时保留首问短标题，用户可以继续聊天。
+
+在输入框中粘贴截图或图片可直接上传，每次一张，沿用附件审核和原件发送限制。聊天记录超过一屏后，右侧按提问顺序显示编号。悬停或用键盘聚焦可预览问题，点击编号跳转，点击下箭头回到最新消息。查看前文时，后续生成的内容不会把视图拉回底部。
+
 ## AI 治理总览与策略配置
 
 管理首页 `/admin` 顶部展示六项输入检测规则。将鼠标悬停在卡片上，或使用 Tab 聚焦，即可查看识别范围、当前强度和已排除的类别。点击可固定详情，按 Esc 可关闭。卡片展示当前策略覆盖范围，风险分布统计历史命中记录。
@@ -377,7 +385,7 @@ uv run alembic upgrade head
 uv run alembic current
 ```
 
-当前迁移头为 `20261022_0001 (head)`，包含用户审计及 PII 引擎元数据。迁移后重启后端。生产静态构建需将 `VITE_API_BASE_URL` 留空，由现有站点同源代理 `/api/`。
+当前迁移头为 `20261223_0001 (head)`，为 `chat_sessions` 增加首问标题生成状态。迁移后重启后端。生产静态构建需将 `VITE_API_BASE_URL` 留空，由现有站点同源代理 `/api/`。
 
 ```powershell
 # 在 backend/ 下运行相关回归测试
@@ -406,6 +414,7 @@ npm.cmd run build
 
 - `POST /api/auth/login`
 - `GET /api/sessions`
+- `POST /api/sessions/{session_id}/title` 由聊天页在确认回复返回 `session_title_pending=true` 时调用，无请求体，返回当前会话标题。
 - `POST /api/chat/preview`
 - `POST /api/chat/confirm`
 - `POST /api/chat/confirm/stream`

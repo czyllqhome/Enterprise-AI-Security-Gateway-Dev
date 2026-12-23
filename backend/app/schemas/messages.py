@@ -93,5 +93,6 @@ class AssistantReplyResponse(BaseModel):
     attachment_context: AttachmentContext = Field(default_factory=AttachmentContext)
     session_id: int
     session_title: str
+    session_title_pending: bool = False
     user_message: MessageResponse
     assistant_message: MessageResponse

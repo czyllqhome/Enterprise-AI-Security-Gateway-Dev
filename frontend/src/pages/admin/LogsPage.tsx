@@ -115,7 +115,8 @@ function LogList({ sessionId, tab, setTab, uploader }: {
             <input
               type="search"
               aria-label="搜索 Prompt 日志"
-              placeholder="按用户、脱敏内容、命中类型或 #会话编号过滤"
+              placeholder="用户、内容、类型或 #会话编号"
+              title="按用户、脱敏内容、命中类型或 #会话编号过滤"
               value={keywordFilter}
               onChange={(event) => setKeywordFilter(event.target.value)}
             />

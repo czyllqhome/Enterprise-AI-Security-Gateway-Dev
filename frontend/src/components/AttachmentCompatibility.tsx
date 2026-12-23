@@ -35,7 +35,7 @@ type Issue = { reason: string; history: boolean };
 export function capabilityHint(target: Target, demo: boolean) {
   const subject = demo ? "当前平台" : "当前模型";
   const allowed = [...new Set(target.types)].filter(type => Object.values(formats).includes(type));
-  if (!allowed.length) return subject + "未开启原件发送，仍可上传 Office、PDF 和图片进行审核。";
+  if (!allowed.length) return "";
   if (target.missingKey) return "当前平台尚未配置，仍可上传 Office、PDF 和图片进行审核。";
   const limit = target.maxBytes ? "，含历史附件合计不超过 " + formatBytes(target.maxBytes) : "";
   return subject + "支持发送 " + allowed.map(formatLabel).join("、") + " 原件" + limit + "。其他可上传格式仅供审核。";

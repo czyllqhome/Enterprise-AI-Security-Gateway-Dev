@@ -18,6 +18,10 @@ class SessionSettingsUpdateRequest(BaseModel):
     model: str = ""
 
 
+class SessionTitle(BaseModel):
+    title: str
+
+
 class SessionSummary(BaseModel):
     id: int
     title: str

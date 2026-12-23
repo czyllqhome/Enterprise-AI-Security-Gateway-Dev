@@ -490,10 +490,12 @@ function DonutChart({
 } & InsightEvents) {
   const radius = 42;
   const circumference = 2 * Math.PI * radius;
-  const total = data.reduce((sum, item) => sum + item.count, 0);
+  const total = formatNumber(data.reduce((sum, item) => sum + item.count, 0));
+  // Fit tabular digits inside the ring, allowing 60 SVG units for the count.
+  const countSize = Math.min(19, 60 / (total.length * 0.58));
   let offset = 0;
   return (
-    <svg className="donut-chart" viewBox="0 0 120 120" role="img" aria-label={`风险分布，合计 ${formatNumber(total)} 次`}>
+    <svg className="donut-chart" viewBox="0 0 120 120" role="img" aria-label={`风险分布，合计 ${total} 次`}>
       <circle cx="60" cy="60" r={radius} fill="none" stroke="var(--line)" strokeWidth="14" />
       {data.map((item) => {
         const dash = (item.value / 100) * circumference;
@@ -518,8 +520,8 @@ function DonutChart({
         offset += dash;
         return segment;
       })}
-      <text x="60" y="58" textAnchor="middle" fontSize={total > 9999 ? 13 : 18}>{formatNumber(total)}</text>
-      <text x="60" y="76" textAnchor="middle" fontSize="10">风险命中</text>
+      <text x="60" y="58" textAnchor="middle" fontSize={countSize}>{total}</text>
+      <text x="60" y="75" textAnchor="middle" fontSize="12">风险命中</text>
     </svg>
   );
 }
@@ -561,19 +563,24 @@ function LineTrendChart({
   series: { key: string; label: string; color: string; values: number[] }[];
 } & InsightEvents) {
   const chart = useRef<SVGSVGElement>(null);
-  const [width, setWidth] = useState(560);
+  const [{ width, labelSize }, setSize] = useState({ width: 560, labelSize: 14 });
   useEffect(() => {
     if (!chart.current || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(([entry]) => setWidth(Math.max(180, Math.floor(entry.contentRect.width))));
+    const observer = new ResizeObserver(([entry]) => setSize({
+      width: Math.max(180, Math.floor(entry.contentRect.width)),
+      labelSize: parseFloat(getComputedStyle(entry.target).fontSize),
+    }));
     observer.observe(chart.current);
     return () => observer.disconnect();
   }, []);
   const height = 220;
   const max = Math.max(4, Math.ceil(Math.max(...series.flatMap((item) => item.values)) / 4) * 4);
-  const left = formatNumber(max).length * 7 + 10;
-  const xFor = (index: number) => left + index * (width - left - 20) / Math.max(trend.length - 1, 1);
-  const yFor = (value: number) => height - 30 - (value / max) * (height - 44);
-  const every = Math.max(1, Math.ceil((trend.length - 1) * 46 / (width - left - 20)));
+  // Reserve space for the widest count and half a date at each edge.
+  const left = Math.max(2 * labelSize, formatNumber(max).length * labelSize * 0.65 + 10);
+  const right = width - 2 * labelSize;
+  const xFor = (index: number) => left + index * (right - left) / Math.max(trend.length - 1, 1);
+  const yFor = (value: number) => height - 2.5 * labelSize - (value / max) * (height - 3.5 * labelSize);
+  const every = Math.max(1, Math.ceil((trend.length - 1) * 4 * labelSize / (right - left)));
 
   return (
     <svg className="line-trend-chart" ref={chart} viewBox={`0 0 ${width} ${height}`} role="img" aria-label="近 14 天请求量、拦截与复核趋势">
@@ -583,7 +590,7 @@ function LineTrendChart({
         return (
           <g key={tick}>
             <text x={left - 10} y={y + 4} textAnchor="end">{formatNumber(value)}</text>
-            <line x1={left} x2={width - 20} y1={y} y2={y} />
+            <line x1={left} x2={right} y1={y} y2={y} />
           </g>
         );
       })}

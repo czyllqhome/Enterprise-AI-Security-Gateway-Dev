@@ -66,18 +66,22 @@ beforeEach(() => {
     if (path === "/api/chat/preview") return preview();
     throw new Error("Unexpected endpoint: " + path);
   });
+  mockStream();
+});
+afterEach(cleanup);
+
+function mockStream(title = session.title, titlePending = false) {
   stream.mockReset().mockImplementation(async (_, options, emit) => {
     const body = JSON.parse(String(options.body));
     await emit({ event: "accepted", scan_event_id: body.scan_event_id });
     await emit({ event: "delta", text: "已整理" });
     await emit({ event: "completed", response: {
-      session_id: session.id, session_title: session.title,
+      session_id: session.id, session_title: title, session_title_pending: titlePending,
       user_message: { id: 1, role: "user", used_content: body.sanitized_message, created_at: session.updated_at },
       assistant_message: { id: 2, role: "assistant", used_content: "已整理完毕。", created_at: session.updated_at },
     } });
   });
-});
-afterEach(cleanup);
+}
 
 async function openChat(text: string) {
   render(<MemoryRouter><ChatPage /></MemoryRouter>);
@@ -104,6 +108,54 @@ function uploadFile(review: UploadedFile["review_result"], id = 2, name = "conta
 }
 
 const otherSession = { ...session, id: 13, title: "新项目讨论" };
+
+it("pastes an unnamed screenshot as one reviewed image and preserves the draft", async () => {
+  const input = await openChat("帮我解释这张截图");
+  const image = new File(["screenshot"], "", { type: "image/png" });
+  api.mockResolvedValueOnce({
+    id: 7, original_filename: "image.png", content_type: image.type, size_bytes: image.size,
+    status: "completed", review_result: blockedFile,
+  });
+  const pasted = fireEvent.paste(input, { clipboardData: {
+    items: [{ kind: "string", type: "text/plain" }, { kind: "file", type: image.type, getAsFile: () => image }],
+  } });
+  expect(pasted).toBe(false);
+  const uploads = api.mock.calls.filter(([path]) => path === "/api/file-review/files/upload?compact=true");
+  expect(uploads).toHaveLength(1);
+  expect((uploads[0][1]?.body as FormData).get("file")).toMatchObject({
+    name: "image.png", size: image.size, type: "image/png",
+  });
+  await screen.findByRole("dialog", { name: "文件含有个人身份信息" });
+  expect(input.value).toBe("帮我解释这张截图");
+  expect((screen.getByRole("button", { name: "发送消息" }) as HTMLButtonElement).disabled).toBe(true);
+  expect(preview).not.toHaveBeenCalled();
+});
+
+it("pastes a named image once when clipboard files and items both contain it", async () => {
+  const input = await openChat("");
+  const image = new File(["photo"], "photo.jpg", { type: "image/jpeg" });
+  api.mockResolvedValueOnce({
+    id: 8, original_filename: image.name, content_type: image.type, size_bytes: image.size,
+    status: "completed", review_result: approved,
+  });
+  fireEvent.paste(input, { clipboardData: {
+    files: [image], items: [{ kind: "file", type: image.type, getAsFile: () => image }],
+  } });
+  await screen.findByText(/不支持发送此格式的原文件/);
+  expect(screen.getByText("photo.jpg")).toBeTruthy();
+  expect(api.mock.calls.filter(([path]) => path.includes("/upload"))).toHaveLength(1);
+  expect(preview).not.toHaveBeenCalled();
+});
+
+it("keeps native text paste and rejects multiple pasted images", async () => {
+  const input = await openChat("草稿");
+  expect(fireEvent.paste(input, { clipboardData: { items: [{ kind: "string", type: "text/plain" }] } })).toBe(true);
+  const image = new File(["image"], "image.png", { type: "image/png" });
+  fireEvent.paste(input, { clipboardData: { files: [image, image] } });
+  expect(screen.getByRole("status").textContent).toContain("一次粘贴一张图片");
+  expect(input.value).toBe("草稿");
+  expect(api.mock.calls.some(([path]) => path.includes("/upload"))).toBe(false);
+});
 
 it("keeps old conversations readable and asks for a replacement when a custom platform is removed", async () => {
   const original = api.getMockImplementation()!;
@@ -157,6 +209,38 @@ async function switchTo(target: typeof session) {
   fireEvent.click(screen.getByRole("button", { name: target.title }));
   await screen.findByRole("heading", { name: target.title });
 }
+
+function mockTitleGeneration() {
+  mockStream("整理会议纪要", true);
+  const request = api.getMockImplementation()!;
+  let finish!: (value: { title: string }) => void;
+  const summary = new Promise(resolve => { finish = resolve; });
+  api.mockImplementation((path, options) => path === "/api/sessions/12/title" ? summary : request(path, options));
+  return finish;
+}
+
+it("updates both the active heading and card from the first question without delaying chat", async () => {
+  const input = await openChat(clean.original_message);
+  const finish = mockTitleGeneration();
+  send();
+  await screen.findByRole("heading", { name: "整理会议纪要" });
+  expect(input.readOnly).toBe(false);
+  expect(api).toHaveBeenCalledWith("/api/sessions/12/title", { method: "POST" });
+  await act(async () => finish({ title: "会议纪要整理" }));
+  expect(screen.getByRole("heading", { name: "会议纪要整理" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "会议纪要整理" }).getAttribute("aria-current")).toBe("page");
+});
+
+it("applies a late title only to its own session after navigating away", async () => {
+  await openTwoSessions();
+  const finish = mockTitleGeneration();
+  send();
+  await screen.findByRole("heading", { name: "整理会议纪要" });
+  await switchTo(otherSession);
+  await act(async () => finish({ title: "会议纪要整理" }));
+  expect(screen.getByRole("heading", { name: otherSession.title })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "会议纪要整理" }).hasAttribute("aria-current")).toBe(false);
+});
 
 it("isolates approved attachments and text drafts when navigating between sessions", async () => {
   const input = await openTwoSessions();
@@ -434,7 +518,10 @@ it("offers compatible configured destinations only and waits for review after a 
     { ...target, provider: "too-small", display_name: "超出限制", attachment_max_bytes: 99 },
   ] }).mockResolvedValueOnce([draft]).mockResolvedValueOnce({ ...draft, messages: [] });
   const input = await openChat(clean.original_message);
-  expect(screen.getByText(/未开启原件发送/)).toBeTruthy();
+  expect(screen.queryByText(/未开启原件发送/)).toBeNull();
+  const upload = screen.getByRole("button", { name: "上传附件" });
+  expect(upload.title).not.toContain("未开启原件发送");
+  expect(upload.hasAttribute("aria-describedby")).toBe(false);
   uploadFile({ ...approved, ...business, review_decision: "needs_confirmation" });
   const report = within(await screen.findByRole("dialog", { name: "请确认附件风险" }));
   expect(report.queryByRole("button", { name: "确认附件风险" })).toBeNull();

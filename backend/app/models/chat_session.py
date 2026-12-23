@@ -10,7 +10,10 @@ class ChatSession(Base):
     __tablename__ = "chat_sessions"
 
     id: Mapped[int] = mapped_column(primary_key=True, index=True)
-    title: Mapped[str] = mapped_column(String(255), default="New Chat")
+    title: Mapped[str] = mapped_column(String(255), default="新对话")
+    # Null distinguishes pre-existing sessions from explicit titles, even if
+    # a new custom title happens to match the old "<username> · Chat N" format.
+    title_pending: Mapped[bool | None] = mapped_column(nullable=True)
     created_by: Mapped[str] = mapped_column(String(128), default="Guest", nullable=False)
     provider: Mapped[str] = mapped_column(String(64), default="openai")
     model: Mapped[str] = mapped_column(String(128), default="gpt-4.1-mini")

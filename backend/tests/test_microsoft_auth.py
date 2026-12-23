@@ -363,7 +363,7 @@ def test_migration_has_single_head():
     from alembic.script import ScriptDirectory
     config = Config()
     config.set_main_option("script_location", str(Path(__file__).parents[1] / "alembic"))
-    assert ScriptDirectory.from_config(config).get_heads() == ["20261022_0001"]
+    assert ScriptDirectory.from_config(config).get_heads() == ["20261223_0001"]
 
 
 def test_microsoft_admin_uses_local_role_and_rejects_id_token_as_session(setup):

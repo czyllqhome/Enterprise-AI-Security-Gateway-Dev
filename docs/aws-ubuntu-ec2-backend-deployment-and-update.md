@@ -119,7 +119,7 @@ sudo -u ai-gateway -H .venv/bin/python -c \
 sudo -u ai-gateway -H .venv/bin/alembic heads
 ```
 
-当前版本应只有一个迁移头 `20261022_0001`。执行 `heads` 仅查看随代码提供的迁移。
+当前版本应只有一个迁移头 `20261223_0001`。执行 `heads` 仅查看随代码提供的迁移。
 
 ### 3.6 创建生产配置，仅限新环境
 
@@ -336,6 +336,8 @@ sudo -u ai-gateway -H .venv/bin/alembic current --check-heads
 ```
 
 在本版中，`20260921_0003` 的下一版为 `20261022_0001`。迁移给 `scan_events` 增加 `pii_hit_count`、`presidio_hit_count` 和 `pii_metadata_json` 三列，并将旧扫描器开关 `privacy_filter` 转成 `pii`。历史扫描记录不会重新分类。迁移不会替管理员选定 PII 引擎。缺少这些列时 API 会拒绝启动。
+
+`20261223_0001` 给 `chat_sessions` 增加 `title_pending`，保留已有标题。若部署环境无需本机 Ollama 概括首问，可在后端设置 `SESSION_TITLE_MODEL=`，聊天页会保留脱敏后的首问短标题。
 
 ### 3.11 创建 API 系统服务，仅限新环境
 

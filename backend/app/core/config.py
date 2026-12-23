@@ -72,6 +72,8 @@ class Settings(BaseSettings):
     chat_context_max_messages: int = Field(default=100, alias="CHAT_CONTEXT_MAX_MESSAGES")
     session_list_limit: int = Field(default=100, alias="SESSION_LIST_LIMIT")
     session_detail_message_limit: int = Field(default=200, alias="SESSION_DETAIL_MESSAGE_LIMIT")
+    session_title_model: str = Field(default="qwen3.5:4b", alias="SESSION_TITLE_MODEL")
+    session_title_timeout_seconds: float = Field(default=12, gt=0, le=60, alias="SESSION_TITLE_TIMEOUT_SECONDS")
     admin_query_lookback_days: int = Field(default=90, alias="ADMIN_QUERY_LOOKBACK_DAYS")
     admin_query_max_rows: int = Field(default=10000, alias="ADMIN_QUERY_MAX_ROWS")
     local_model_cache_dir: str = Field(

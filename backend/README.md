@@ -91,7 +91,7 @@ The Users screen supports deleting local and Microsoft users. Deletion clears cr
 
 ## Database Migrations
 
-The current head is `20260921_0003`, following the Microsoft authentication migration `20260921_0002`. Stop the API, run `uv run alembic upgrade head`, verify with `uv run alembic current`, then restart. Existing compatible `user_management_logs` tables are validated and reused without deleting their records; missing indexes are added. Do not use `stamp head` to bypass missing schema changes.
+The current head is `20261223_0001`, which adds `chat_sessions.title_pending` for first-question titles. Stop the API, run `uv run alembic upgrade head`, verify with `uv run alembic current`, then restart. Existing compatible `user_management_logs` tables are validated and reused without deleting their records. Missing indexes are added. Do not use `stamp head` to bypass missing schema changes.
 
 
 Install dependencies and apply migrations from `backend/`:

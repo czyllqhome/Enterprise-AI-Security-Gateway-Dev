@@ -6,7 +6,7 @@ from ..core.auth import get_current_user, is_demo_admin
 from ..core.db import get_db
 from ..models.chat_session import ChatSession
 from ..models.user import User
-from ..schemas.sessions import SessionCreateRequest, SessionDetail, SessionSettingsUpdateRequest, SessionSummary
+from ..schemas.sessions import SessionCreateRequest, SessionDetail, SessionSettingsUpdateRequest, SessionSummary, SessionTitle
 from ..services.llm.provider_factory import get_attachment_capabilities
 from ..services.provider_credential_service import UnsupportedProviderError
 from ..services.session_service import SessionNotFoundError, SessionService
@@ -29,8 +29,9 @@ def _set_visible_settings(summary: SessionSummary, user: User) -> None:
         summary.model = ""
 
 
-def _session_summary(session: ChatSession, user: User) -> SessionSummary:
+def _session_summary(session: ChatSession, user: User, title: str) -> SessionSummary:
     summary = SessionSummary.model_validate(session)
+    summary.title = title
     _set_visible_settings(summary, user)
     return summary
 
@@ -49,7 +50,7 @@ def create_session(
             model=payload.model,
             use_demo_default=_use_demo_default(current_user, payload.model),
         )
-        return _session_summary(session, current_user)
+        return _session_summary(session, current_user, session.title)
     except UnsupportedProviderError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
@@ -59,8 +60,22 @@ def list_sessions(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> list[SessionSummary]:
-    sessions = SessionService(db).list_sessions(username=current_user.username)
-    return [_session_summary(session, current_user) for session in sessions]
+    service = SessionService(db)
+    sessions = service.list_sessions(username=current_user.username)
+    titles = service.display_titles(sessions)
+    return [_session_summary(session, current_user, titles[session.id]) for session in sessions]
+
+
+@router.post("/{session_id}/title", response_model=SessionTitle)
+def summarize_title(
+    session_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> SessionTitle:
+    try:
+        return SessionTitle(title=SessionService(db).summarize_title(session_id, current_user.username))
+    except SessionNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
 
 
 @router.get("/{session_id}", response_model=SessionDetail)
@@ -100,14 +115,15 @@ def update_session_settings(
     db: Session = Depends(get_db),
 ) -> SessionSummary:
     try:
-        session = SessionService(db).update_session_settings(
+        service = SessionService(db)
+        session = service.update_session_settings(
             session_id=session_id,
             provider=payload.provider,
             model=payload.model,
             use_demo_default=_use_demo_default(current_user, payload.model),
             username=current_user.username,
         )
-        return _session_summary(session, current_user)
+        return _session_summary(session, current_user, service.display_title(session))
     except SessionNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
     except UnsupportedProviderError as exc:

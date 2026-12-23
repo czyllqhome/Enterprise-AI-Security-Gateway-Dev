@@ -3,21 +3,19 @@ import {
   AttachmentCompatibility, capabilityHint, reviewExtensions, sendIssue, targetCapabilities, uploadingType,
 } from "../components/AttachmentCompatibility";
 import { PersonalRulesDialog } from "../components/PersonalRulesDialog";
-import { ChangeEvent, DragEvent, FormEvent, KeyboardEvent, useEffect, useMemo, useRef, useState } from "react";
+import { ChangeEvent, ClipboardEvent, DragEvent, FormEvent, KeyboardEvent, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowUp, CheckCircle2, ChevronDown, ChevronRight, FileText, LayoutDashboard, Layers, ListChecks, LoaderCircle,
   MessageSquare, Paperclip, Plus, ShieldAlert, ShieldCheck, SlidersHorizontal, Trash2, X,
 } from "lucide-react";
 import { Link } from "react-router-dom";
-import { GatewayMark } from "../components/Brand";
 import { ActionDialog } from "../components/ActionDialog";
 import { Workspace } from "../components/Workspace";
-import { ChatMessage } from "../components/ChatMessage";
+import { ChatTranscript, type PendingUserMessage } from "../components/ChatTranscript";
 import { SendReview } from "../components/SendReview";
 import { apiFetch, apiStream } from "../api/client";
 import type { AttachmentContext, BusinessSensitiveFinding, ChatPreview, ChatSession, ChatSessionDetail, Message, Provider, UploadedFile } from "../api/types";
 import { useAuth } from "../state/AuthContext";
-import { messageText } from "../utils/format";
 import { canViewAdmin } from "../utils/roles";
 
 type DemoSample = {
@@ -34,15 +32,10 @@ type ChatStreamEvent =
 type AssistantReply = {
   session_id: number;
   session_title: string;
+  session_title_pending?: boolean;
   user_message: Message;
   assistant_message: Message;
   attachment_context?: AttachmentContext;
-};
-
-type PendingUserMessage = {
-  content: string;
-  attachmentName: string;
-  createdAt: string;
 };
 
 type ChatDraft = {
@@ -53,6 +46,8 @@ type ChatDraft = {
   uploadingSize?: number;
   uploadError?: string;
 };
+
+const imageExtensions = reviewExtensions.filter(ext => uploadingType(ext).startsWith("image/"));
 
 function sessionGroup(value: string) {
   const start = new Date();
@@ -124,7 +119,6 @@ export function ChatPage() {
   const [personalRulesOpen, setPersonalRulesOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const messageInputRef = useRef<HTMLTextAreaElement | null>(null);
-  const messagePaneRef = useRef<HTMLDivElement | null>(null);
   const attachmentInputRef = useRef<HTMLInputElement | null>(null);
   const dragDepthRef = useRef(0);
   const [draggingFile, setDraggingFile] = useState(false);
@@ -161,13 +155,6 @@ export function ChatPage() {
   useEffect(() => {
     void runSessionAction(bootstrap);
   }, []);
-
-  useEffect(() => {
-    const pane = messagePaneRef.current;
-    if (pane) {
-      pane.scrollTop = pane.scrollHeight;
-    }
-  }, [pendingUserMessage, selected?.id, selected?.messages.length, streamingReply]);
 
   useEffect(() => { resizeMessageInput(); }, [message]);
 
@@ -350,8 +337,9 @@ export function ChatPage() {
       body: JSON.stringify({ provider: nextProvider, model: demo ? "" : nextModel }),
     });
     setAcknowledgedAttachmentReview(null);
-    setSelected({ ...selected, ...updated });
-    setSessions(items => items.map(item => item.id === updated.id ? updated : item));
+    // A title may have finished generating while the settings request was in flight.
+    setSelected(current => current?.id === updated.id ? { ...current, ...updated, title: current.title } : current);
+    setSessions(items => items.map(item => item.id === updated.id ? { ...updated, title: item.title } : item));
     setProvider(updated.provider);
     setModel(updated.model);
   }
@@ -414,6 +402,16 @@ export function ChatPage() {
       setStatus(exc instanceof Error ? exc.message : "发送失败。");
     } finally {
       setLoading(false);
+    }
+  }
+
+  async function summarizeSession(sessionId: number) {
+    try {
+      const { title } = await apiFetch<{ title: string }>(`/api/sessions/${sessionId}/title`, { method: "POST" });
+      setSessions(items => items.map(item => item.id === sessionId ? { ...item, title } : item));
+      setSelected(current => current?.id === sessionId ? { ...current, title } : current);
+    } catch {
+      // The completed reply already contains a usable title from the sanitized first question.
     }
   }
 
@@ -482,6 +480,7 @@ export function ChatPage() {
             )));
             setPendingUserMessage(null);
             setStreamingReply("");
+            if (event.response.session_title_pending) void summarizeSession(event.response.session_id);
           } else if (event.event === "error") {
             throw new Error(event.detail || "模型流式输出失败。");
           }
@@ -536,6 +535,29 @@ export function ChatPage() {
     if (event.key !== "Enter" || event.shiftKey || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
     event.preventDefault();
     if (!event.repeat && canSubmit) event.currentTarget.form?.requestSubmit();
+  }
+
+  function handleMessagePaste(event: ClipboardEvent<HTMLTextAreaElement>) {
+    const { files, items } = event.clipboardData;
+    // Some browsers expose a screenshot only through items. Don't count both representations.
+    const pasted = files?.length ? Array.from(files) : Array.from(items ?? [])
+      .filter(item => item.kind === "file")
+      .map(item => item.getAsFile())
+      .filter((file): file is File => file !== null);
+    if (!pasted.some(file => file.type.startsWith("image/")
+      || imageExtensions.some(ext => file.name.toLowerCase().endsWith(ext)))) return;
+
+    event.preventDefault();
+    if (locked || uploadingAttachment) return;
+    if (pasted.length !== 1) {
+      setStatus("每次仅支持上传一个附件，请一次粘贴一张图片。");
+      return;
+    }
+    const file = pasted[0];
+    const extension = imageExtensions.find(ext => uploadingType(ext) === file.type);
+    void uploadAttachment(extension && !file.name.includes(".")
+      ? new File([file], (file.name || "image") + extension, { type: file.type })
+      : file);
   }
 
   function handleDragEnter(event: DragEvent<HTMLElement>) {
@@ -688,6 +710,7 @@ export function ChatPage() {
   );
 
   const empty = !selected?.messages.length && !pendingUserMessage;
+  const showUploadHint = Boolean(beforeUpload && !attachmentName && !reviewing && currentProvider);
   const selectionWarning = missingProvider ? "此会话使用的平台已移除，请重新选择模型平台。"
     : missingModel ? "原模型已移除，请选择其他模型。" : "";
   const composerStatus = status || uploadError || selectionWarning || (uploadingName ? `正在上传附件 ${uploadingName}...` : "");
@@ -742,21 +765,8 @@ export function ChatPage() {
 
         <div className="chat-split">
           <div className={`chat-column${empty && !reviewOpen ? " empty-chat" : ""}`}>
-            <div className="message-pane" ref={messagePaneRef}>
-              <div className="conversation">
-                {selected?.messages.map((item) => <ChatMessage key={item.id} role={item.role}
-                  text={messageText(item)} date={item.created_at} files={item.attachments?.map(file => file.filename)}
-                  sensitive={item.has_sensitive_data} />)}
-                {pendingUserMessage && <ChatMessage pending role="user" text={pendingUserMessage.content}
-                  date={pendingUserMessage.createdAt} files={pendingUserMessage.attachmentName ? [pendingUserMessage.attachmentName] : []} />}
-                {streamingReply && <ChatMessage pending role="assistant" text={streamingReply} />}
-                {empty && <div className="chat-intro">
-                  <GatewayMark size={40} />
-                  <h2>{loading ? "正在准备会话…" : "开始安全对话"}</h2>
-                  <p>输入问题或拖入文件，发送前会先进行安全检查。</p>
-                </div>}
-              </div>
-            </div>
+            <ChatTranscript key={draftKey} messages={selected?.messages} pending={pendingUserMessage}
+              streamingReply={streamingReply} loading={loading} />
 
             <footer className="chat-input-dock" aria-label="消息输入区">
               <form className={`composer${reviewing ? " reviewing" : ""}`} data-blocked={businessNoticeBlocked} onSubmit={handleSubmit}>
@@ -795,14 +805,14 @@ export function ChatPage() {
                   </section>
                 )}
                 <textarea ref={messageInputRef} value={message} readOnly={locked} rows={2}
-                  onChange={handleMessageChange} onKeyDown={handleMessageKeyDown} aria-label="输入消息"
+                  onChange={handleMessageChange} onKeyDown={handleMessageKeyDown} onPaste={handleMessagePaste} aria-label="输入消息"
                   placeholder={empty ? "输入消息，或添加文件…" : "继续提问，或添加文件…"} />
                 <div className="composer-actions">
                   <input type="file" ref={attachmentInputRef} hidden accept={reviewExtensions.join(",")}
                     disabled={loading || reviewing || uploadingAttachment} onChange={handleAttachmentChange} />
                   <button type="button" className="icon-btn" onClick={() => attachmentInputRef.current?.click()}
-                    disabled={locked || uploadingAttachment} title={"上传附件 · 支持 Office、PDF 和图片 · " + beforeUpload}
-                    aria-label="上传附件" aria-describedby={!attachmentName && !reviewing && currentProvider ? "attachment-support" : undefined}>
+                    disabled={locked || uploadingAttachment} title={"上传附件 · 支持 Office、PDF 和图片" + (beforeUpload ? " · " + beforeUpload : "")}
+                    aria-label="上传附件" aria-describedby={showUploadHint ? "attachment-support" : undefined}>
                     <Paperclip size={18} />
                   </button>
                   <span className="composer-divider" />
@@ -842,11 +852,14 @@ export function ChatPage() {
                   </button>}
                 </div>
               </form>
-              {!attachmentName && !reviewing && currentProvider &&
+              {showUploadHint &&
                 <p className="attachment-support" id="attachment-support">{beforeUpload}</p>}
               <div className="chat-status" role="status">
                 {!reviewing && composerStatus ? composerStatus : !reviewing && currentProvider?.requires_api_key && !currentProvider.configured
-                  ? "当前提供商尚未配置 API Key" : "Enter 发送 · Shift + Enter 换行 · 支持拖入 Office、PDF 和图片"}
+                  ? "当前提供商尚未配置 API Key" : <span className="chat-shortcuts">
+                    <span>Enter 发送 · Shift + Enter 换行</span>
+                    <span>可拖入文件或粘贴图片</span>
+                  </span>}
               </div>
             </footer>
           </div>
