@@ -11,6 +11,9 @@ from ..schemas.image_recognition import ImageRecognitionConfig
 from .guardrails.presidio_scanner import model_versions
 
 
+IMAGE_FORMATS = {"image/png": "PNG", "image/jpeg": "JPEG", "image/bmp": "BMP", "image/webp": "WEBP"}
+
+
 def sha256(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
 
@@ -92,15 +95,15 @@ def verify_mime(filename: str, content: bytes) -> str:
         except zipfile.BadZipFile as exc:
             raise ValueError("Unreadable Office file.") from exc
         return mime
-    image_formats = {".png": "PNG", ".jpg": "JPEG", ".jpeg": "JPEG", ".bmp": "BMP", ".webp": "WEBP"}
-    if extension in image_formats:
+    image_mime = "image/" + ("jpeg" if extension == ".jpg" else extension[1:])
+    if image_mime in IMAGE_FORMATS:
         from PIL import Image
         try:
             with Image.open(io.BytesIO(content)) as image:
-                if image.format != image_formats[extension]:
+                if image.format != IMAGE_FORMATS[image_mime]:
                     raise ValueError("Image content does not match the extension.")
                 image.verify()
         except Exception as exc:
             raise ValueError("Unreadable image or mismatched extension.") from exc
-        return "image/" + ("jpeg" if extension in {".jpg", ".jpeg"} else extension[1:])
+        return image_mime
     raise ValueError("Original file type is not supported.")

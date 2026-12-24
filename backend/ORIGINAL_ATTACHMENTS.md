@@ -47,6 +47,7 @@ JPEG includes both `.jpg` and `.jpeg`. Office files can pass review but remain e
 - Authorized retry: `POST /api/file-review/files/{id}/retry`.
 - Authorized revocation and local byte cleanup: `DELETE /api/file-review/files/{id}`. Access is revoked before cleanup is attempted.
 - Chat preview returns `snapshot_id`; confirm must submit it with the same prompt and attachment reference. Duplicate confirmation does not issue another model call.
-- New chat messages show the user's text and original-file card; extraction appears only in collapsible review details.
+- Chat shows thumbnails for images and file cards for documents. Extracted content stays in the review details.
+- `GET /api/sessions/{session_id}/messages/{message_id}/attachments/{file_id}/preview` returns a PNG thumbnail up to 560 pixels on its longest side. Add `?full=true` for the original image. Both requests require the sender's bearer token, a completed send in their session and a matching, reviewed original. Missing, revoked or inaccessible images return 404. Previewing history does not authorize a new send.
 
 Unverified legacy files, incomplete coverage, unavailable required scanners, blocked business-sensitive content, private information requiring redaction, and changed file hashes cannot be forwarded. The gateway does not modify an original to bypass this decision.

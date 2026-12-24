@@ -8,7 +8,7 @@
 .admin-dashboard :is(button, div, section), .token-usage-shell :is(div, article) { min-width: 0; }
 .admin-dashboard :is(strong, span, small, p, h2), .token-usage-shell article { overflow-wrap: anywhere; }
 .admin-dashboard button { text-align: left; }
-.admin-dashboard button:not(.icon-btn,.posture-tabs button):hover { background: #f5f8fe; }
+.admin-dashboard button:not(.icon-btn,.posture-tabs button):hover { background: var(--accent-soft); }
 .admin-dashboard em { font-style: normal; }
 .admin-dashboard :is(.empty-state,.muted), .token-usage-shell .empty-state { font-size: var(--text-small); margin-block: 14px; }
 .dashboard-panel, .risk-posture-panel, .risk-intelligence-panel,
@@ -37,10 +37,10 @@
 .admin-dashboard :is(.scanner-status-grid,.dashboard-metric-grid,.daily-risk-grid) button:focus-visible { outline-offset: -3px; }
 .rule-overview { position: relative; }
 .scanner-status-card { gap: 5px; padding-block: 16px; font-size: var(--text-body); line-height: 1.45; font-weight: 600; }
-.rule-icon { display: flex; align-items: center; justify-content: space-between; width: 100%; margin-bottom: 4px; color: var(--blue); }
+.rule-icon { display: flex; align-items: center; justify-content: space-between; width: 100%; margin-bottom: 4px; color: var(--accent-ink); }
 .rule-icon svg + svg { color: var(--muted); }
-.scanner-status-card[aria-expanded=true] { background: var(--blue-soft); box-shadow: inset 0 -3px var(--blue); }
-.scanner-status-card[aria-expanded=true] .rule-icon svg + svg { color: var(--blue); transform: rotate(180deg); }
+.scanner-status-card[aria-expanded=true] { background: var(--accent-soft); box-shadow: inset 0 -3px var(--accent); }
+.scanner-status-card[aria-expanded=true] .rule-icon svg + svg { color: var(--accent-ink); transform: rotate(180deg); }
 .rule-coverage {
   position: absolute;
   inset: calc(100% + 6px) 0 auto;
@@ -52,19 +52,19 @@
   overflow: auto;
   padding: 20px 50px 20px 22px;
   background: var(--surface);
-  border: 1px solid #cedaf0;
+  border: 1px solid var(--accent-border);
   border-radius: var(--radius);
-  box-shadow: 0 12px 32px #12234121;
+  box-shadow: 0 12px 32px #27252321;
   font-size: var(--text-small);
   overflow-wrap: anywhere;
 }
 .rule-coverage .icon-btn { position: absolute; right: 9px; top: 9px; }
 .rule-coverage-intro { padding-right: 18px; border-right: 1px solid var(--line); }
 .rule-coverage :is(p, details) { margin-top: 7px; color: var(--muted); }
-.rule-coverage summary { color: var(--blue); width: fit-content; }
+.rule-coverage summary { color: var(--accent-ink); width: fit-content; }
 .rule-availability { display: flex; gap: 12px; font-size: var(--text-caption); margin-top: 8px; }
 .rule-coverage ul { padding: 0; margin: 10px 0 0; list-style: none; display: flex; flex-wrap: wrap; gap: 7px; }
-.rule-coverage li { font-size: var(--text-small); padding: 4px 10px; background: var(--blue-soft); color: #214887; border-radius: 5px; }
+.rule-coverage li { font-size: var(--text-small); padding: 4px 10px; background: var(--accent-soft); color: var(--accent-ink); border-radius: 5px; }
 .rule-coverage .rule-warning { color: var(--orange); }
 .scanner-status-card strong { display: flex; align-items: center; gap: 4px; color: var(--muted); font-weight: 400; font-size: var(--text-caption); white-space: nowrap; }
 .scanner-status-card.active strong { color: var(--green); }
@@ -75,9 +75,9 @@
 }
 .risk-posture-panel { padding-block: 16px; }
 .posture-tabs { display: flex; align-items: center; flex-wrap: wrap; gap: 2px; background: var(--soft); padding: 3px; border-radius: 7px; }
-.posture-tabs button { text-align: center; border-radius: 5px; padding: 6px 12px; color: #46546b; font-size: var(--text-small); }
-.posture-tabs button:hover { color: var(--blue); }
-.posture-tabs button[aria-pressed=true] { color: var(--blue); background: var(--surface); box-shadow: 0 1px 3px #17284922; font-weight: 600; }
+.posture-tabs button { text-align: center; border-radius: 5px; padding: 6px 12px; color: var(--muted); font-size: var(--text-small); }
+.posture-tabs button:hover { color: var(--accent-ink); }
+.posture-tabs button[aria-pressed=true] { color: var(--accent-ink); background: var(--surface); box-shadow: 0 1px 3px #27252322; font-weight: 600; }
 .posture-summary { display: grid; width: 100%; gap: 18px; grid-template-columns: 1fr 1fr 1.25fr 1.6fr; align-items: center; border-radius: 6px; }
 .posture-summary > span, .dashboard-metric-card span, .daily-risk-card span, .token-metric > span { color: var(--muted); font-size: var(--text-small); }
 .posture-summary strong, .token-metric strong { font-size: clamp(1.625rem, 2.9cqi, 2.125rem); font-weight: 600; line-height: 1.35; letter-spacing: -.015em; color: var(--ink); }
@@ -144,11 +144,11 @@
 .risk-user-list, .incident-feed { max-height: 28rem; overflow-y: auto; scrollbar-width: thin; }
 .risk-user-list button { grid-template-columns: 32px 1fr auto; }
 .risk-user-list .rank { color: var(--muted); font-size: var(--text-caption); }
-.risk-user-list em { color: var(--blue); font-size: var(--text-reading); font-weight: 600; }
+.risk-user-list em { color: var(--accent-ink); font-size: var(--text-reading); font-weight: 600; }
 .weekly-bars { display: flex; align-items: end; gap: 1.25%; margin-top: 19px; }
 .weekly-bars button { flex: 1 1 0; }
 .weekly-bars button div { height: 152px; display: flex; justify-content: center; align-items: end; gap: 3px; border-bottom: 1px solid var(--line); }
-.weekly-bars button div span { width: min(12px, 24%); background: var(--blue); border-radius: 2px 2px 0 0; }
+.weekly-bars button div span { width: min(12px, 24%); background: var(--accent-ink); border-radius: 2px 2px 0 0; }
 .weekly-bars button div span:nth-child(2) { background: #c94b4b; }
 .weekly-bars button div span:nth-child(3) { background: #d58b30; }
 .weekly-bars button strong { display: block; text-align: center; white-space: nowrap; color: var(--muted); font-weight: 400; margin-top: 7px; font-size: var(--text-caption); }
@@ -172,11 +172,11 @@
   border: 1px solid var(--line);
   border-radius: var(--radius);
   background: var(--surface);
-  box-shadow: 0 12px 36px #12234126;
+  box-shadow: 0 12px 36px #27252326;
   font-size: var(--text-small);
   overflow-wrap: anywhere;
 }
-.insight-detail-panel .panel-title-row { color: var(--blue); margin-bottom: 5px; font-size: var(--text-caption); }
+.insight-detail-panel .panel-title-row { color: var(--accent-ink); margin-bottom: 5px; font-size: var(--text-caption); }
 .insight-detail-panel p { margin-top: 6px; color: var(--muted); }
 .insight-count { margin: 10px 0; display: flex; justify-content: space-between; border-bottom: 1px solid var(--line); padding-bottom: 10px; }
 .insight-detail-panel ul { margin: 0; padding-left: 17px; }
@@ -191,8 +191,8 @@
 .token-trend-bars { display: flex; gap: 1%; padding-top: 8px; container: token-days / inline-size; }
 .token-trend-day { flex: 1 1 0; display: flex; flex-direction: column; align-items: center; }
 .token-trend-day div { width: 100%; height: 158px; display: flex; flex-direction: column-reverse; align-items: center; border-bottom: 1px solid var(--line); }
-.token-trend-day span { width: min(24px, 62%); background: var(--blue); }
-.token-trend-day span + span { background: #78aedf; border-radius: 3px 3px 0 0; }
+.token-trend-day span { width: min(24px, 62%); background: var(--accent-ink); }
+.token-trend-day span + span { background: var(--accent); border-radius: 3px 3px 0 0; }
 .token-trend-day:hover { background: var(--soft); }
 .token-trend-day small { white-space: nowrap; color: var(--muted); padding-top: 7px; font-size: var(--text-caption); }
 /* Show fewer dates on narrow plots, keeping the latest date and every data bar. */
@@ -206,8 +206,8 @@
 .token-focus-card > :first-child { display: flex; gap: 12px; align-items: center; justify-content: space-between; }
 .token-focus-card strong { font-size: var(--text-reading); }
 .token-utilization { font-size: 2.125rem; font-weight: 600; letter-spacing: -.015em; margin-top: 8px; }
-.token-gauge { height: 9px; border-radius: 3px; margin: 7px 0 16px; background: #e7edf6; overflow: hidden; }
-.token-gauge span { display: block; height: 100%; background: var(--blue); }
+.token-gauge { height: 9px; border-radius: 3px; margin: 7px 0 16px; background: var(--line); overflow: hidden; }
+.token-gauge span { display: block; height: 100%; background: var(--accent-ink); }
 .watch .token-gauge span { background: #d58b30; }
 .limit .token-gauge span { background: #c94b4b; }
 .token-focus-card p + p { margin-top: 5px; }
@@ -237,7 +237,7 @@
   cursor: help;
   outline-offset: -3px;
 }
-.usage-heading button:is(:hover, :focus-visible, [aria-describedby]) { color: var(--blue); }
+.usage-heading button:is(:hover, :focus-visible, [aria-describedby]) { color: var(--accent-ink); }
 .usage-tooltip {
   position: fixed;
   z-index: 10;
@@ -249,13 +249,13 @@
 .usage-tooltip > div {
   display: grid;
   gap: 6px;
-  background: var(--navy);
-  color: #f1f5ff;
+  background: var(--charcoal);
+  color: var(--surface);
   padding: 12px 15px;
   border-radius: 8px;
-  box-shadow: 0 6px 20px #12234126;
+  box-shadow: 0 6px 20px #27252326;
 }
-.usage-tooltip b { color: #a9ceff; margin-right: 3px; }
+.usage-tooltip b { color: var(--accent-hover); margin-right: 3px; }
 
 @container (max-width: 67rem) {
   .scanner-status-card { padding-inline: 12px; }

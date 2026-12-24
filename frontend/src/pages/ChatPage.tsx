@@ -11,6 +11,7 @@ import {
 import { Link } from "react-router-dom";
 import { ActionDialog } from "../components/ActionDialog";
 import { Workspace } from "../components/Workspace";
+import { ChatImage } from "../components/ChatImage";
 import { ChatTranscript, type PendingUserMessage } from "../components/ChatTranscript";
 import { SendReview } from "../components/SendReview";
 import { apiFetch, apiStream } from "../api/client";
@@ -40,6 +41,7 @@ type AssistantReply = {
 
 type ChatDraft = {
   message?: string;
+  image?: Blob;
   attachment?: UploadedFile | null;
   reviewProgress?: string;
   staleReview?: boolean;
@@ -145,7 +147,7 @@ export function ChatPage() {
   // Only keep drafts in memory. Async callbacks close over the originating key.
   const [drafts, setDrafts] = useState<Record<number, ChatDraft>>({});
   const draftKey = selected?.id ?? 0;
-  const { message = "", attachment = null, uploadingName, uploadingSize, uploadError, staleReview, reviewProgress } = drafts[draftKey] ?? {};
+  const { message = "", attachment = null, image, uploadingName, uploadingSize, uploadError, staleReview, reviewProgress } = drafts[draftKey] ?? {};
   const uploadingAttachment = Boolean(uploadingName);
   const attachmentName = uploadingName || attachment?.original_filename || "";
   const [status, setStatus] = useState("");
@@ -371,6 +373,7 @@ export function ChatPage() {
     setPendingUserMessage({
       content: prompt.trim(),
       attachmentName,
+      image,
       createdAt: new Date().toISOString(),
     });
     try {
@@ -441,6 +444,7 @@ export function ChatPage() {
     setPendingUserMessage({
       content: targetPreview.sanitized_message,
       attachmentName,
+      image,
       createdAt: new Date().toISOString(),
     });
     let accepted = false;
@@ -639,7 +643,7 @@ export function ChatPage() {
       return;
     }
     resetReview();
-    updateDraft({ attachment: null, reviewProgress: undefined, uploadingName: file.name, uploadingSize: file.size, uploadError: undefined, staleReview: false });
+    updateDraft({ attachment: null, image: undefined, reviewProgress: undefined, uploadingName: file.name, uploadingSize: file.size, uploadError: undefined, staleReview: false });
     setStatus("");
     const form = new FormData();
     form.append("file", file);
@@ -657,7 +661,13 @@ export function ChatPage() {
         method: "POST",
         body: form,
       });
-      finishUpload({ attachment: uploaded });
+      // Only render an image once the gateway has verified its type.
+      const mime = uploaded.content_type;
+      finishUpload({
+        attachment: uploaded,
+        image: mime?.startsWith("image/") && mime === uploadingType(file.name)
+          ? file.slice(0, file.size, mime) : undefined,
+      });
     } catch (exc) {
       finishUpload({ uploadError: exc instanceof Error ? exc.message : "附件上传失败。" });
     }
@@ -665,7 +675,7 @@ export function ChatPage() {
 
   function clearAttachment() {
     setStatus("");
-    updateDraft({ attachment: null, reviewProgress: undefined, uploadingName: undefined, uploadError: undefined, staleReview: false });
+    updateDraft({ attachment: null, image: undefined, reviewProgress: undefined, uploadingName: undefined, uploadError: undefined, staleReview: false });
     resetReview();
   }
 
@@ -781,7 +791,7 @@ export function ChatPage() {
 
         <div className="chat-split">
           <div className={`chat-column${empty && !reviewOpen ? " empty-chat" : ""}`}>
-            <ChatTranscript key={draftKey} messages={selected?.messages} pending={pendingUserMessage}
+            <ChatTranscript key={draftKey} sessionId={draftKey} messages={selected?.messages} pending={pendingUserMessage}
               streamingReply={streamingReply} loading={loading} />
 
             <footer className="chat-input-dock" aria-label="消息输入区">
@@ -794,6 +804,7 @@ export function ChatPage() {
                   <section className="attachment-preview" data-state={fileState}
                     data-incompatible={Boolean(reviewComplete && issue)} aria-label="附件">
                     <div className="attachment-preview-head">
+                      {image && <ChatImage key={attachment?.id} compact filename={attachmentName} source={image} />}
                       {filePending ? <LoaderCircle className="spin" size={18} />
                         : fileState === "blocked" || fileState === "incomplete" ? <ShieldAlert size={18} />
                         : attachmentReady ? <CheckCircle2 size={18} /> : <FileText size={18} />}

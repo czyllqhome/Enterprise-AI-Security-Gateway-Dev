@@ -2,16 +2,19 @@ import { ArrowDown } from "lucide-react";
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { Message } from "../api/types";
 import { messageText } from "../utils/format";
+import { uploadingType } from "./AttachmentCompatibility";
 import { GatewayMark } from "./Brand";
 import { ChatMessage } from "./ChatMessage";
 
 export type PendingUserMessage = {
   content: string;
   attachmentName: string;
+  image?: Blob;
   createdAt: string;
 };
 
 type TranscriptProps = {
+  sessionId: number;
   messages?: Message[];
   pending: PendingUserMessage | null;
   streamingReply: string;
@@ -22,7 +25,7 @@ function questionTop(pane: HTMLElement, target: HTMLElement) {
   return Math.max(0, Math.min(target.offsetTop - 18, pane.scrollHeight - pane.clientHeight));
 }
 
-export function ChatTranscript({ messages, pending, streamingReply, loading }: TranscriptProps) {
+export function ChatTranscript({ sessionId, messages, pending, streamingReply, loading }: TranscriptProps) {
   const paneRef = useRef<HTMLDivElement>(null);
   const conversationRef = useRef<HTMLDivElement>(null);
   const stopsRef = useRef<HTMLDivElement>(null);
@@ -35,8 +38,12 @@ export function ChatTranscript({ messages, pending, streamingReply, loading }: T
 
   const history = useMemo(() => messages?.map(item => (
     <ChatMessage key={item.id} role={item.role} text={messageText(item)} date={item.created_at}
-      files={item.attachments?.map(file => file.filename)} sensitive={item.has_sensitive_data} />
-  )), [messages]);
+      files={item.attachments?.map(file => ({
+        filename: file.filename,
+        image: item.role === "user" && uploadingType(file.filename)?.startsWith("image/")
+          ? `/api/sessions/${sessionId}/messages/${item.id}/attachments/${file.file_id}/preview` : undefined,
+      }))} sensitive={item.has_sensitive_data} />
+  )), [messages, sessionId]);
   const questions = useMemo(() => {
     const texts = messages?.filter(item => item.role === "user").map(messageText) ?? [];
     if (pending) texts.push(pending.content);
@@ -117,7 +124,7 @@ export function ChatTranscript({ messages, pending, streamingReply, loading }: T
     setActive(index ?? questions.length - 1);
     pane.scrollTop = target ? questionTop(pane, target) : pane.scrollHeight;
     if (target && !window.matchMedia?.("(prefers-reduced-motion: reduce)").matches) {
-      target.querySelector("p")?.animate?.([{ backgroundColor: "#c7dcff" }, { backgroundColor: "var(--blue-soft)" }], 850);
+      target.querySelector("p")?.animate?.([{ backgroundColor: "#ffdfaa" }, { backgroundColor: "var(--accent-soft)" }], 850);
     }
   }
 
@@ -127,7 +134,8 @@ export function ChatTranscript({ messages, pending, streamingReply, loading }: T
         <div className="conversation" ref={conversationRef}>
           {history}
           {pending && <ChatMessage pending role="user" text={pending.content}
-            date={pending.createdAt} files={pending.attachmentName ? [pending.attachmentName] : []} />}
+            date={pending.createdAt} files={pending.attachmentName
+              ? [{ filename: pending.attachmentName, image: pending.image }] : []} />}
           {streamingReply && <ChatMessage pending role="assistant" text={streamingReply} />}
           {!messages?.length && !pending && <div className="chat-intro">
             <GatewayMark size={40} />

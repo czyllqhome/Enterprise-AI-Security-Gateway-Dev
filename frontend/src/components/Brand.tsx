@@ -28,9 +28,9 @@ export function AuthLayout({ children }: { children: ReactNode }) {
                 transform={`translate(${i * 14} ${i * 9})`} opacity={0.18 + i * 0.03} />
             ))}
           </g>
-          <path d="M269 12 574 166V520H269Z" fill="#3a70dd" opacity=".16" />
-          <path d="M75 510V332L403 164l318 160v192" fill="#112342" opacity=".92" />
-          <g stroke="#729ff0" strokeWidth="1">
+          <path d="M269 12 574 166V520H269Z" fill="var(--accent)" opacity=".16" />
+          <path d="M75 510V332L403 164l318 160v192" fill="var(--charcoal)" opacity=".92" />
+          <g stroke="var(--accent)" strokeWidth="1">
             {Array.from({ length: 21 }, (_, i) => (
               <path key={i} d="M75 510V332L403 164l318 160v192"
                 transform={`translate(${i * -13} ${i * 9})`} opacity={0.95 - i * 0.04} />

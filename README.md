@@ -484,6 +484,8 @@ npm.cmd run build
 
 聊天输入栏默认显示文件名、类型、状态与审核决定；提取内容仅在折叠的“审核详情（仅用于安全与隐私检查）”中查看。预扫描只扫描用户 Prompt，并创建绑定用户、会话、模型、配置、Prompt 和附件哈希的发送快照。确认阶段重新校验快照、一次性 `scan_proof`、权限、审核策略和实际原件哈希，然后将用户 Prompt 与原文件作为独立输入发送给明确支持该 MIME 的模型。提取正文、OCR、视觉描述和审核摘要不会加入业务 Prompt，也不会在模型不支持原件时充当降级输入。
 
+图片上传后可在输入栏预览。发送成功后，聊天记录按需加载缩略图，点击可放大查看原图，按 Esc 关闭。仅发送者能查看自己会话中的图片。原件被撤销、丢失或校验失败时，消息保留文件名并提示“图片预览不可用”。查看历史图片不会再次调用模型。
+
 详细协议、worker、配置和失败关闭规则见 [`backend/ORIGINAL_ATTACHMENTS.md`](backend/ORIGINAL_ATTACHMENTS.md)，开发及验收记录见 [`design md/attachment-understanding-development-plan.md`](design%20md/attachment-understanding-development-plan.md)。
 
 本地单进程开发默认使用内嵌 worker：

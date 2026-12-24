@@ -1,5 +1,6 @@
-import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import { apiBaseUrl, setStoredToken } from "../api/client";
 import type { Message } from "../api/types";
 import { ChatTranscript } from "./ChatTranscript";
 
@@ -16,6 +17,82 @@ const pending = { content: "继续提问", attachmentName: "", createdAt: histor
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  setStoredToken(null);
+});
+
+const withFiles = {
+  ...message(42, "user", "描述这张图"),
+  attachments: [
+    { file_id: 113, filename: "照片.PNG", sha256: "image" },
+    { file_id: 114, filename: "说明.pdf", sha256: "pdf" },
+  ],
+};
+
+it("loads only the signed-in user's thumbnail, fetches the original on demand and releases both URLs", async () => {
+  const create = vi.fn().mockReturnValueOnce("blob:thumb").mockReturnValueOnce("blob:full");
+  const revoke = vi.fn();
+  vi.stubGlobal("URL", class extends URL {
+    static createObjectURL = create;
+    static revokeObjectURL = revoke;
+  });
+  const fetch = vi.fn().mockResolvedValue({
+    ok: true, headers: new Headers({ "Content-Type": "image/png" }), blob: async () => new Blob(["png"]),
+  });
+  vi.stubGlobal("fetch", fetch);
+  setStoredToken("test-session");
+  const view = render(<ChatTranscript sessionId={12} messages={[withFiles]} pending={null} streamingReply="" loading={false} />);
+  const button = await screen.findByRole("button", { name: "放大查看 照片.PNG" });
+  expect(within(button).getByRole("img").getAttribute("src")).toBe("blob:thumb");
+  expect(screen.getByText("说明.pdf")).toBeTruthy();
+  expect(fetch).toHaveBeenCalledTimes(1);
+  const path = apiBaseUrl + "/api/sessions/12/messages/42/attachments/113/preview";
+  expect(fetch.mock.calls[0][0]).toBe(path);
+  expect(fetch.mock.calls[0][1].headers.get("Authorization")).toBe("Bearer test-session");
+  expect(fetch.mock.calls[0][1].cache).toBe("no-store");
+  fireEvent.click(button);
+  const viewer = within(screen.getByRole("dialog", { name: "图片预览 照片.PNG" }));
+  expect(fetch.mock.calls[1][0]).toBe(path + "?full=true");
+  await waitFor(() => expect(viewer.getByRole("img").getAttribute("src")).toBe("blob:full"));
+  fireEvent.click(viewer.getByRole("button", { name: "关闭图片预览" }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(revoke.mock.calls).toEqual([["blob:full"]]);
+  view.unmount();
+  expect(revoke).toHaveBeenCalledWith("blob:thumb");
+});
+
+it.each([[404, "application/json"], [200, "image/svg+xml"]] as const)(
+  "keeps a filename in place of an unavailable or unsupported image (%i %s)", async (status, mime) => {
+    const blob = vi.fn();
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue({
+      status, ok: status === 200, headers: new Headers({ "Content-Type": mime }), blob,
+    }));
+    render(<ChatTranscript sessionId={12} messages={[withFiles]} pending={null} streamingReply="" loading={false} />);
+    await screen.findByText("图片预览不可用");
+    expect(screen.getByText("照片.PNG")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /放大查看/ })).toBeNull();
+    expect(blob).not.toHaveBeenCalled();
+  },
+);
+
+it("defers offscreen images and cancels unfinished loads when leaving a conversation", () => {
+  let enterView!: () => void;
+  vi.stubGlobal("IntersectionObserver", class {
+    constructor(callback: (entries: { isIntersecting: boolean }[]) => void) {
+      enterView = () => callback([{ isIntersecting: true }]);
+    }
+    observe() {}
+    disconnect() {}
+  });
+  const fetch = vi.fn().mockReturnValue(new Promise(() => {}));
+  vi.stubGlobal("fetch", fetch);
+  const view = render(<ChatTranscript sessionId={12} messages={[withFiles]} pending={null} streamingReply="" loading={false} />);
+  expect(fetch).not.toHaveBeenCalled();
+  act(() => enterView());
+  expect(fetch).toHaveBeenCalledTimes(1);
+  const signal = fetch.mock.calls[0][1].signal;
+  expect(signal.aborted).toBe(false);
+  view.unmount();
+  expect(signal.aborted).toBe(true);
 });
 
 // jsdom has no layout. Simulate the scrollable pane and the height changes from streaming.
@@ -28,7 +105,7 @@ function renderTranscript() {
     }
     disconnect() {}
   });
-  const view = render(<ChatTranscript messages={history} pending={null} streamingReply="" loading={false} />);
+  const view = render(<ChatTranscript sessionId={12} messages={history} pending={null} streamingReply="" loading={false} />);
   const pane = view.container.querySelector<HTMLElement>(".message-pane")!;
   let height = 300;
   let top = 0;
@@ -70,7 +147,7 @@ it("shows a jump back to a single question only once the reply overflows", () =>
 it("tracks questions through scrolling, streaming, a jump to history and completion", () => {
   const { pane, rerender, grow } = renderTranscript();
   grow(1200);
-  rerender(<ChatTranscript messages={history} pending={pending} streamingReply="开始回复" loading />);
+  rerender(<ChatTranscript sessionId={12} messages={history} pending={pending} streamingReply="开始回复" loading />);
   Object.defineProperty(screen.getAllByRole("article", { name: "你" })[1], "offsetTop", { value: 1220 });
   grow(1800);
   const first = screen.getByRole("button", { name: /跳转到问题 1/ });
@@ -90,9 +167,9 @@ it("tracks questions through scrolling, streaming, a jump to history and complet
   const reading = pane.scrollTop;
   grow(2500);
   const completed = [...history, message(3, "user", pending.content), message(4, "assistant", "完整回复")];
-  rerender(<ChatTranscript messages={completed} pending={null} streamingReply="" loading={false} />);
+  rerender(<ChatTranscript sessionId={12} messages={completed} pending={null} streamingReply="" loading={false} />);
   expect(pane.scrollTop).toBe(reading);
   expect(first.getAttribute("aria-current")).toBe("location");
-  rerender(<ChatTranscript messages={completed} pending={{ ...pending, content: "第三问" }} streamingReply="" loading />);
+  rerender(<ChatTranscript sessionId={12} messages={completed} pending={{ ...pending, content: "第三问" }} streamingReply="" loading />);
   expect(pane.scrollTop).toBe(2200);
 });

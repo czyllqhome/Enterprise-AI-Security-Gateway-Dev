@@ -2,12 +2,13 @@ import { Check, Copy, FileSpreadsheet, FileText, LoaderCircle, ShieldCheck } fro
 import { useState } from "react";
 import { formatDateTime } from "../utils/format";
 import { GatewayMark } from "./Brand";
+import { ChatImage } from "./ChatImage";
 
 type ChatMessageProps = {
   role: "assistant" | "user";
   text: string;
   date?: string;
-  files?: string[];
+  files?: { filename: string; image?: string | Blob }[];
   sensitive?: boolean;
   pending?: boolean;
 };
@@ -35,7 +36,9 @@ export function ChatMessage({ role, text, date, files, sensitive, pending }: Cha
           {sensitive && user && <span><ShieldCheck size={13} />已脱敏</span>}
           {pending && <span><LoaderCircle className="spin" size={13} />{user ? "正在发送…" : "正在生成…"}</span>}
         </div>
-        {files?.map((filename, index) => (
+        {files?.map(({ filename, image }, index) => image ? (
+          <ChatImage key={typeof image === "string" ? image : index} filename={filename} source={image} />
+        ) : (
           <div key={index} className="message-file">
             {/\.xlsx$/i.test(filename) ? <FileSpreadsheet size={24} /> : <FileText size={24} />}
             <div><strong>{filename}</strong><small>原文件附件</small></div>

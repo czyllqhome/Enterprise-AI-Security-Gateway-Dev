@@ -1,13 +1,15 @@
 from sqlalchemy.orm import Session
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Response, status
 
 from ..core.auth import get_current_user, is_demo_admin
 from ..core.db import get_db
 from ..models.chat_session import ChatSession
 from ..models.user import User
 from ..schemas.sessions import SessionCreateRequest, SessionDetail, SessionSettingsUpdateRequest, SessionSummary, SessionTitle
+from ..services.attachment_access_service import AttachmentAccessError
 from ..services.llm.provider_factory import get_attachment_capabilities
+from ..services.message_image_preview import read_message_image
 from ..services.provider_credential_service import UnsupportedProviderError
 from ..services.session_service import SessionNotFoundError, SessionService
 
@@ -93,6 +95,20 @@ def get_session(
         return detail
     except SessionNotFoundError as exc:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+
+@router.get("/{session_id}/messages/{message_id}/attachments/{file_id}/preview", response_class=Response)
+def preview_message_image(
+    session_id: int, message_id: int, file_id: int, full: bool = False,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Response:
+    headers = {"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
+    try:
+        content, mime = read_message_image(db, current_user, session_id, message_id, file_id, full=full)
+    except AttachmentAccessError:
+        raise HTTPException(status_code=404, detail="图片预览不可用。", headers=headers) from None
+    return Response(content, media_type=mime, headers={**headers, "Content-Disposition": "inline"})
 
 
 @router.delete("/{session_id}", status_code=status.HTTP_204_NO_CONTENT)

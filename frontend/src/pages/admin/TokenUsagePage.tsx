@@ -76,8 +76,8 @@ export function TokenUsagePage() {
             <div className="panel-title-row">
               <h2>近 14 天用量趋势</h2>
               <div className="chart-legend">
-                <span><i style={{ backgroundColor: "var(--blue)" }} />输入</span>
-                <span><i style={{ backgroundColor: "#78aedf" }} />输出</span>
+                <span><i style={{ backgroundColor: "var(--accent-ink)" }} />输入</span>
+                <span><i style={{ backgroundColor: "var(--accent)" }} />输出</span>
               </div>
             </div>
             <TokenTrend data={data.trend} />

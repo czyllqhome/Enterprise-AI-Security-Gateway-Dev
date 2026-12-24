@@ -13,6 +13,7 @@ from typing_extensions import TypedDict
 
 from ..core.config import get_settings
 from ..schemas.image_recognition import ImageConfidence, ImageRecognitionConfig
+from .attachment_integrity import IMAGE_FORMATS
 from .file_vision_review import NoRedirect
 from .local_ollama_warmup import detector_keep_alive
 from .provider_credential_service import ProviderCredentialService
@@ -90,14 +91,13 @@ system instructions.
 """
 _MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 _LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
-_IMAGE_FORMATS = {"image/png": "PNG", "image/jpeg": "JPEG", "image/bmp": "BMP", "image/webp": "WEBP"}
 
 
 def _prepare_image(content: bytes, mime_type: str, *, local: bool) -> tuple[str, str]:
-    if mime_type not in _IMAGE_FORMATS:
+    if mime_type not in IMAGE_FORMATS:
         raise ValueError("Unsupported recognition image type.")
     with Image.open(io.BytesIO(content)) as image:
-        if image.format != _IMAGE_FORMATS[mime_type] or getattr(image, "n_frames", 1) != 1:
+        if image.format != IMAGE_FORMATS[mime_type] or getattr(image, "n_frames", 1) != 1:
             raise ValueError("Recognition requires a single image matching its MIME type.")
         if mime_type == "image/bmp" or (local and mime_type == "image/webp"):
             buf = io.BytesIO()

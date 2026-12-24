@@ -89,13 +89,13 @@ type Insight = {
 
 const riskColors: Record<string, string> = {
   prompt_injection: "#c94b4b",
-  pii_or_secret: "#245fe0",
+  pii_or_secret: "var(--accent-ink)",
   business_sensitive: "#d58b30",
   source_code: "#248759",
-  restricted_topic: "#419ec5",
+  restricted_topic: "#1a939c",
   document_risk: "#7964ba",
   manual_rejection: "#bf648b",
-  other: "#8290a5",
+  other: "#867f77",
 };
 
 const categories: Record<string, [string, string]> = {
@@ -380,7 +380,7 @@ function RiskPosturePanel({
         <span>请求量<strong>{formatNumber(selected.total)}</strong></span>
         <span>每分钟请求<strong>{selected.requests_per_minute}</strong></span>
         <span>风险请求<strong>{formatNumber(selected.risk_count)}<small>{posture.label}</small></strong></span>
-        <MiniSparkline points={selected.sparkline} color="var(--blue)" width={220} height={54} />
+        <MiniSparkline points={selected.sparkline} color="var(--accent)" width={220} height={54} />
       </button>
     </section>
   );
@@ -528,7 +528,7 @@ function DonutChart({
 
 function DailySecurityTrend({ data, onInsight, onLeave }: { data: DashboardData } & InsightEvents) {
   const series = [
-    { key: "total", label: "请求量", color: "var(--blue)", values: data.trend.map((point) => point.total) },
+    { key: "total", label: "请求量", color: "var(--accent-ink)", values: data.trend.map((point) => point.total) },
     { key: "blocked", label: "已拦截", color: "#c94b4b", values: data.trend.map((point) => point.blocked) },
     { key: "needs_review", label: "需复核", color: "#d58b30", values: data.trend.map((point) => point.needs_review) },
   ];
@@ -635,7 +635,7 @@ function DailyRiskCards({ data, onInsight, onLeave }: { data: DashboardData } & 
   const promptCount = data.intervention_types.find((item) => item.key === "prompt_injection")?.count ?? promptPoints.reduce((sum, value) => sum + value, 0);
   const cards = [
     { label: "拦截请求", period: "近 14 天", value: data.blocked_requests, points: blockedPoints, color: "#c94b4b" },
-    { label: "个人信息", value: data.pii_requests, period: "近 24 小时", points: piiPoints, color: "var(--blue)" },
+    { label: "个人信息", value: data.pii_requests, period: "近 24 小时", points: piiPoints, color: riskColors.pii_or_secret },
     { label: "商务敏感", value: data.business_sensitive_requests, period: "近 24 小时", points: businessPoints, color: "#d58b30" },
     { label: "提示注入", value: promptCount, period: "近 24 小时", points: promptPoints, color: "#c94b4b" },
   ];
@@ -719,7 +719,7 @@ function WeeklyTrend({ data, onInsight, onLeave }: { data: DashboardData } & Ins
     <section className="dashboard-panel">
       <div className="panel-title-row"><h2>近 7 天安全扫描</h2></div>
       <div className="chart-legend">
-        <span><i style={{ backgroundColor: "var(--blue)" }} />请求量</span>
+        <span><i style={{ backgroundColor: "var(--accent-ink)" }} />请求量</span>
         <span><i style={{ backgroundColor: "#c94b4b" }} />已拦截</span>
         <span><i style={{ backgroundColor: "#d58b30" }} />需复核</span>
       </div>
@@ -986,7 +986,7 @@ function seriesColor(key: string) {
     return "#c94b4b";
   }
   if (key === "pii_or_secret" || key === "pii") {
-    return "var(--blue)";
+    return riskColors.pii_or_secret;
   }
   if (key === "business_sensitive" || key === "business") {
     return "#d58b30";

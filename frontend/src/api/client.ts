@@ -28,7 +28,7 @@ export class ApiConnectionError extends Error {
   }
 }
 
-export async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> {
+async function request(path: string, options: RequestInit): Promise<Response> {
   const token = getStoredToken();
   const headers = new Headers(options.headers);
   if (!headers.has("Content-Type") && options.body && !(options.body instanceof FormData)) {
@@ -38,16 +38,27 @@ export async function apiFetch<T>(path: string, options: RequestInit = {}): Prom
     headers.set("Authorization", `Bearer ${token}`);
   }
 
-  let response: Response;
   try {
-    response = await fetch(`${API_BASE_URL}${path}`, {
+    return await fetch(`${API_BASE_URL}${path}`, {
       ...options,
       headers,
     });
   } catch {
     throw new ApiConnectionError();
   }
+}
 
+export async function fetchChatImage(path: string, signal: AbortSignal): Promise<Blob> {
+  const response = await request(path, { signal, cache: "no-store", redirect: "error" });
+  const mime = response.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
+  if (!response.ok || !mime || !["image/png", "image/jpeg", "image/webp", "image/bmp"].includes(mime)) {
+    throw new ApiError(response.status, "图片预览不可用");
+  }
+  return response.blob();
+}
+
+export async function apiFetch<T>(path: string, options: RequestInit = {}): Promise<T> {
+  const response = await request(path, options);
   if (response.status === 204) {
     return undefined as T;
   }
@@ -68,22 +79,9 @@ export async function apiStream<T>(
   options: RequestInit,
   onEvent: (event: T) => void | Promise<void>,
 ): Promise<void> {
-  const token = getStoredToken();
   const headers = new Headers(options.headers);
-  if (!headers.has("Content-Type") && options.body && !(options.body instanceof FormData)) {
-    headers.set("Content-Type", "application/json");
-  }
   headers.set("Accept", "application/x-ndjson");
-  if (token) {
-    headers.set("Authorization", `Bearer ${token}`);
-  }
-
-  let response: Response;
-  try {
-    response = await fetch(`${API_BASE_URL}${path}`, { ...options, headers });
-  } catch {
-    throw new ApiConnectionError();
-  }
+  const response = await request(path, { ...options, headers });
 
   if (!response.ok) {
     const contentType = response.headers.get("content-type") || "";

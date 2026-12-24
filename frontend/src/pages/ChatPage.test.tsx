@@ -1,11 +1,11 @@
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { apiFetch, apiStream } from "../api/client";
+import { apiFetch, apiStream, fetchChatImage } from "../api/client";
 import type { ChatPreview, UploadedFile } from "../api/types";
 import { ChatPage } from "./ChatPage";
 
-vi.mock("../api/client", () => ({ apiFetch: vi.fn(), apiStream: vi.fn() }));
+vi.mock("../api/client", () => ({ apiFetch: vi.fn(), apiStream: vi.fn(), fetchChatImage: vi.fn() }));
 const auth = vi.hoisted(() => ({ role: "user" }));
 vi.mock("../state/AuthContext", () => ({
   useAuth: () => ({ user: { username: "test", display_name: "测试用户", role: auth.role } }),
@@ -68,7 +68,10 @@ beforeEach(() => {
   });
   mockStream();
 });
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.unstubAllGlobals();
+});
 
 function mockStream(title = session.title, titlePending = false) {
   stream.mockReset().mockImplementation(async (_, options, emit) => {
@@ -108,6 +111,46 @@ function uploadFile(review: UploadedFile["review_result"], id = 2, name = "conta
 }
 
 const otherSession = { ...session, id: 13, title: "新项目讨论" };
+
+it("previews a local image while sending and switches to the saved message when the stream completes", async () => {
+  const original = api.getMockImplementation()!;
+  api.mockImplementation(async (path, options) => path === "/api/sessions/12"
+    ? { ...session, messages: [], attachment_mime_types: ["image/png"] }
+    : original(path, options));
+  const saved = new Blob(["saved"]);
+  vi.mocked(fetchChatImage).mockResolvedValueOnce(saved);
+  vi.stubGlobal("URL", class extends URL {
+    static createObjectURL = (blob: Blob | MediaSource) => blob === saved ? "blob:saved" : "blob:local";
+    static revokeObjectURL = vi.fn();
+  });
+  let finish!: () => void;
+  const gate = new Promise<void>(resolve => { finish = resolve; });
+  const normalStream = stream.getMockImplementation()!;
+  stream.mockImplementation(async (path, options, emit) => normalStream(path, options, async event => {
+    const item = event as { event: string; response: { user_message: object } };
+    if (item.event === "completed") {
+      await gate;
+      item.response.user_message = {
+        ...item.response.user_message, attachments: [{ file_id: 113, filename: "image.png", sha256: "hash" }],
+      };
+    }
+    await emit(event);
+  }));
+  await openChat(clean.original_message);
+  uploadFile(approved, 113, "image.png", "image/png");
+  const draft = within(await screen.findByRole("region", { name: "附件" }));
+  expect((await draft.findByAltText("image.png")).getAttribute("src")).toBe("blob:local");
+  preview.mockReturnValueOnce({ ...clean, attachment_file_id: 113 });
+  send();
+  await screen.findByText("已整理");
+  const pending = within(screen.getByRole("article", { name: "你" }));
+  expect(pending.getByAltText("image.png").getAttribute("src")).toBe("blob:local");
+  expect(fetchChatImage).not.toHaveBeenCalled();
+  finish();
+  await screen.findByText("已整理完毕。");
+  expect((await screen.findByAltText("image.png")).getAttribute("src")).toBe("blob:saved");
+  expect(fetchChatImage).toHaveBeenCalledWith("/api/sessions/12/messages/1/attachments/113/preview", expect.any(AbortSignal));
+});
 
 it("shows each review phase and polls compact results only after completion", async () => {
   await openChat("检查附件");
